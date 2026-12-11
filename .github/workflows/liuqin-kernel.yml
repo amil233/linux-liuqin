@@ -79,10 +79,9 @@ jobs:
             "$out/.config" "$tree/liuqin/config/liuqin.config"
           make -C "$tree" O="$out" ARCH=arm64 olddefconfig
 
-          # 这些选项决定设备能不能起来：UFS 要内建（stage 1 没有模块树），
-          # gadget 要内建（救援通道），字体决定 earlycon 能不能读。只在符号
-          # 存在于这棵树时断言：驱动还没合入时 olddefconfig 会丢掉它，队列里
-          # 的补丁加上 Kconfig 后断言自然生效。
+          # Only assert symbols this tree defines: a driver that is not here yet
+          # gets dropped by olddefconfig and starts being checked once the queue
+          # adds its Kconfig entry.
           assert_option() {
             sym=${1%%=*}; sym=${sym#CONFIG_}
             if grep -rqE "^config +$sym$" --include=Kconfig* .; then

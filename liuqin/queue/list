@@ -1,9 +1,4 @@
-# Device patches applied on top of this branch by the CI workflow, in order.
-# One file name per line, .diff suffix.  A patch leaves this list once it is
-# merged upstream.
-#
-# The queue is the part of the liuqin series that has not been accepted yet.
-# It is populated by rebasing the kernel-ark liuqin-fedora commits onto this
-# branch; patches that do not apply are the current work, not a build problem.
+# Device patches applied in order by the CI workflow, .diff suffix.
+# A patch leaves the list once it is merged upstream.
 #
 # Empty today: the series still lives in kernel-ark liuqin-fedora.
