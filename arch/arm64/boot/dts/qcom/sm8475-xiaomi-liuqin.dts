@@ -25,7 +25,7 @@
 
 / {
 	model = "Xiaomi Pad 6 Pro";
-	compatible = "xiaomi,liuqin", "qcom,sm8475";
+	compatible = "xiaomi,liuqin", "qcom,sm8475", "qcom,sm8450";
 	chassis-type = "tablet";
 
 	aliases {
