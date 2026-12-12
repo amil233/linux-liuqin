@@ -107,11 +107,11 @@ jobs:
           tree=$GITHUB_WORKSPACE/linux
           out=$GITHUB_WORKSPACE/out/kernel
           localversion="-g$(git -C "$tree" rev-parse --short=12 HEAD)"
-          targets=(Image)
+          targets=(Image modules)
           if [ -f "$tree/arch/arm64/boot/dts/qcom/sm8475-xiaomi-liuqin.dts" ]; then
             targets+=(qcom/sm8475-xiaomi-liuqin.dtb)
           else
-            echo "::notice::no sm8475-xiaomi-liuqin.dts yet; building Image only"
+            echo "::notice::no sm8475-xiaomi-liuqin.dts yet; building Image and modules only"
           fi
           make -C "$tree" O="$out" ARCH=arm64 -j"$(nproc)" \
             KBUILD_BUILD_USER=liuqin KBUILD_BUILD_HOST=build KBUILD_BUILD_VERSION=1 \
@@ -119,6 +119,38 @@ jobs:
             LOCALVERSION="$localversion" CC="ccache aarch64-linux-gnu-gcc" \
             KCFLAGS="-ffile-prefix-map=$tree=/build/linux -ffile-prefix-map=$out=/build/kernel" \
             "${targets[@]}"
+
+      - name: Package the module tree
+        run: |
+          set -euo pipefail
+          tree=$GITHUB_WORKSPACE/linux
+          out=$GITHUB_WORKSPACE/out/kernel
+          dest=$GITHUB_WORKSPACE/out/kernel-modules
+          release=$(cat "$out/include/config/kernel.release")
+          case $release in ''|*[!A-Za-z0-9._+-]*)
+            echo "unsafe kernel release: $release" >&2; exit 1 ;;
+          esac
+          stage=$(mktemp -d)
+          trap 'rm -rf "$stage"' EXIT
+          make -C "$tree" O="$out" ARCH=arm64 \
+            CC="ccache aarch64-linux-gnu-gcc" INSTALL_MOD_PATH="$stage/usr" \
+            INSTALL_MOD_STRIP=1 modules_install
+          mods=$stage/usr/lib/modules/$release
+          test -d "$mods"
+          rm -f "$mods/build" "$mods/source"
+          /usr/sbin/depmod -b "$stage/usr" "$release"
+
+          rm -rf "$dest"; mkdir -p "$dest"
+          (cd "$stage" && find usr/lib/modules -type f -print0 |
+            LC_ALL=C sort -z | xargs -0 sha256sum) >"$dest/modules.manifest"
+          tar -C "$stage" --sort=name --mtime='@0' --owner=0 --group=0 \
+            --numeric-owner -cf "$dest/modules.tar" usr/lib/modules
+          printf '%s\n' "$release" >"$dest/kernel.release"
+          printf '%s\n' "$(git -C "$tree" rev-parse HEAD)" >"$dest/kernel.commit"
+          (cd "$dest" && sha256sum modules.tar modules.manifest kernel.release \
+            kernel.commit >SHA256SUMS)
+          printf 'kernel release: %s\n' "$release"
+          printf 'modules: %s\n' "$(grep -c '\.ko' "$dest/modules.manifest")"
 
       - name: Record the build identity
         run: |
@@ -140,6 +172,18 @@ jobs:
           PY
           (cd out/kernel && sha256sum arch/arm64/boot/Image .config build-info.json \
             >SHA256SUMS)
+
+      - name: Build the kernel RPM
+        run: |
+          set -euo pipefail
+          commit=$(git -C "$GITHUB_WORKSPACE/linux" rev-parse HEAD)
+          artifact=project/ci/liuqin-kernel-$commit
+          mkdir -p "$artifact"
+          ln -sfn "$PWD/out/kernel" "$artifact/kernel"
+          ln -sfn "$PWD/out/kernel-modules" "$artifact/kernel-modules"
+          sh project/tools/fedora-container.sh \
+            "KERNEL_DIR=/work/${artifact#project/} sh tools/build-liuqin-kernel-rpm.sh build"
+          sudo chown -R "$(id -u):$(id -g)" project/out
 
       - name: Assemble boot.img
         run: |
@@ -165,13 +209,15 @@ jobs:
           cp out/kernel/build-info.json out/artifact/
           if [ -f project/out/boot/boot-liuqin-native.img ]; then
             cp project/out/boot/boot-liuqin-native.img out/artifact/boot.img
-            (cd out/artifact && 7z a -t7z -mx=5 -ms=on boot.7z boot.img >/dev/null)
-            rm -f out/artifact/boot.img
+            cp project/out/fedora-rpm/kernel-liuqin-*.aarch64.rpm out/artifact/
+            (cd out/artifact && 7z a -t7z -mx=5 -ms=on boot.7z boot.img \
+              kernel-liuqin-*.aarch64.rpm >/dev/null)
+            rm -f out/artifact/boot.img out/artifact/kernel-liuqin-*.aarch64.rpm
             (cd out/artifact && sha256sum boot.7z build-info.json >SHA256SUMS)
           else
             echo "::notice::no boot.img in this run; uploading the build artifacts only"
           fi
-          ls -lh out/artifact out/kernel
+          ls -lh out/artifact out/kernel out/kernel-modules
           df -h /
 
       - name: Upload the flashable set
@@ -196,4 +242,6 @@ jobs:
         run: |
           set -euo pipefail
           printf 'kernel release: %s\n' "$(cat out/kernel/include/config/kernel.release)"
+          printf 'modules: %s\n' "$(grep -c '\.ko' out/kernel-modules/modules.manifest)"
+          ls -lh project/out/fedora-rpm
           ls -lh out/artifact
