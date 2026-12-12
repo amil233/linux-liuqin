@@ -54,20 +54,6 @@ jobs:
           restore-keys: |
             liuqin-ccache-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Apply the device queue
-        run: |
-          set -euo pipefail
-          cd linux
-          git config user.name  "liuqin ci"
-          git config user.email "liuqin-ci@localhost"
-          queue=liuqin/queue/list
-          test -f "$queue" || { echo "no $queue"; exit 0; }
-          echo "device patches in the queue: $(grep -cvE '^(#|$)' "$queue" || true)"
-          while read -r patch; do
-            case ${patch:-} in ''|'#'*) continue ;; esac
-            git am --3way "liuqin/queue/$patch"
-          done <"$queue"
-
       - name: Configure
         run: |
           set -euo pipefail
@@ -85,7 +71,7 @@ jobs:
           # adds its Kconfig entry.
           assert_option() {
             sym=${1%%=*}; sym=${sym#CONFIG_}
-            if grep -rqE "^config +$sym$" --include=Kconfig* "$tree"; then
+            if grep -rqE "^(menu)?config +$sym$" --include=Kconfig* "$tree"; then
               grep -qxF "$1" "$out/.config" || {
                 echo "the configuration lost: $1" >&2; exit 1; }
             else
@@ -95,7 +81,7 @@ jobs:
           for option in CONFIG_SCSI_UFSHCD=y CONFIG_SCSI_UFSHCD_PLATFORM=y \
                         CONFIG_SCSI_UFS_QCOM=y CONFIG_PHY_QCOM_QMP_UFS=y \
                         CONFIG_SM_GCC_8450=y CONFIG_INTERCONNECT_QCOM_SM8450=y \
-                        CONFIG_PINCTRL_SM8450=y CONFIG_PINCTRL_SM8475=y \
+                        CONFIG_PINCTRL_SM8450=y \
                         CONFIG_PHY_QCOM_QMP_COMBO=y \
                         CONFIG_PHY_QCOM_USB_SNPS_FEMTO_V2=y \
                         CONFIG_PHY_QCOM_I2C_EUSB2_REPEATER=y CONFIG_TYPEC=y \
@@ -121,11 +107,11 @@ jobs:
           tree=$GITHUB_WORKSPACE/linux
           out=$GITHUB_WORKSPACE/out/kernel
           localversion="-g$(git -C "$tree" rev-parse --short=12 HEAD)"
-          targets=(Image modules)
+          targets=(Image)
           if [ -f "$tree/arch/arm64/boot/dts/qcom/sm8475-xiaomi-liuqin.dts" ]; then
             targets+=(qcom/sm8475-xiaomi-liuqin.dtb)
           else
-            echo "::notice::no sm8475-xiaomi-liuqin.dts yet; building Image and modules only"
+            echo "::notice::no sm8475-xiaomi-liuqin.dts yet; building Image only"
           fi
           make -C "$tree" O="$out" ARCH=arm64 -j"$(nproc)" \
             KBUILD_BUILD_USER=liuqin KBUILD_BUILD_HOST=build KBUILD_BUILD_VERSION=1 \
@@ -134,38 +120,6 @@ jobs:
             KCFLAGS="-ffile-prefix-map=$tree=/build/linux -ffile-prefix-map=$out=/build/kernel" \
             "${targets[@]}"
 
-      - name: Package the module tree
-        run: |
-          set -euo pipefail
-          tree=$GITHUB_WORKSPACE/linux
-          out=$GITHUB_WORKSPACE/out/kernel
-          dest=$GITHUB_WORKSPACE/out/kernel-modules
-          release=$(cat "$out/include/config/kernel.release")
-          case $release in ''|*[!A-Za-z0-9._+-]*)
-            echo "unsafe kernel release: $release" >&2; exit 1 ;;
-          esac
-          stage=$(mktemp -d)
-          trap 'rm -rf "$stage"' EXIT
-          make -C "$tree" O="$out" ARCH=arm64 \
-            CC="ccache aarch64-linux-gnu-gcc" INSTALL_MOD_PATH="$stage/usr" \
-            INSTALL_MOD_STRIP=1 modules_install
-          mods=$stage/usr/lib/modules/$release
-          test -d "$mods"
-          rm -f "$mods/build" "$mods/source"
-          /usr/sbin/depmod -b "$stage/usr" "$release"
-
-          rm -rf "$dest"; mkdir -p "$dest"
-          (cd "$stage" && find usr/lib/modules -type f -print0 |
-            LC_ALL=C sort -z | xargs -0 sha256sum) >"$dest/modules.manifest"
-          tar -C "$stage" --sort=name --mtime='@0' --owner=0 --group=0 \
-            --numeric-owner -cf "$dest/modules.tar" usr/lib/modules
-          printf '%s\n' "$release" >"$dest/kernel.release"
-          printf '%s\n' "$(git -C "$tree" rev-parse HEAD)" >"$dest/kernel.commit"
-          (cd "$dest" && sha256sum modules.tar modules.manifest kernel.release \
-            kernel.commit >SHA256SUMS)
-          printf 'kernel release: %s\n' "$release"
-          printf 'modules: %s\n' "$(grep -c '\.ko' "$dest/modules.manifest")"
-
       - name: Record the build identity
         run: |
           set -euo pipefail
@@ -173,20 +127,14 @@ jobs:
           import hashlib, json, subprocess, sys
           from pathlib import Path
           ws = Path(sys.argv[1])
-          tree, out, mods = ws / 'linux', ws / 'out/kernel', ws / 'out/kernel-modules'
+          tree, out = ws / 'linux', ws / 'out/kernel'
           sha = lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
           commit = subprocess.check_output(
               ['git', '-C', str(tree), 'rev-parse', 'HEAD'], text=True).strip()
           info = {
               'commit': commit,
-              'kernel_release': (mods / 'kernel.release').read_text().strip(),
+              'kernel_release': (out / 'include/config/kernel.release').read_text().strip(),
               'config_sha256': sha(out / '.config'),
-              'prepared_modules': {
-                  'directory': 'kernel-modules',
-                  'files': {n: sha(mods / n) for n in
-                            ('modules.tar', 'modules.manifest',
-                             'kernel.release', 'kernel.commit')},
-              },
           }
           (out / 'build-info.json').write_text(json.dumps(info, indent=2) + '\n')
           PY
@@ -210,13 +158,6 @@ jobs:
             sh project/tools/build-liuqin-fedora-boot.sh
           sudo chown -R "$(id -u):$(id -g)" project/out/boot
 
-      - name: Skip the RPM
-        run: |
-          # This is a boot.img test branch, not a package build.  The
-          # panel/backlight/DRM stack is built in, so the image does not
-          # need a matching RPM or module tree to light the screen.
-          echo "skipping kernel RPM for the test boot.img"
-
       - name: Pack the flashable set
         run: |
           set -euo pipefail
@@ -230,7 +171,7 @@ jobs:
           else
             echo "::notice::no boot.img in this run; uploading the build artifacts only"
           fi
-          ls -lh out/artifact out/kernel out/kernel-modules
+          ls -lh out/artifact out/kernel
           df -h /
 
       - name: Upload the flashable set
@@ -242,28 +183,11 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload the build products
-        uses: actions/upload-artifact@v4
-        with:
-          name: liuqin-kernel-${{ github.sha }}
-          if-no-files-found: warn
-          compression-level: 0
-          path: |
-            out/artifact/SHA256SUMS
-            out/artifact/build-info.json
-            out/kernel/arch/arm64/boot/Image
-            out/kernel/arch/arm64/boot/dts/qcom/sm8475-xiaomi-liuqin.dtb
-            out/kernel/.config
-            out/kernel/SHA256SUMS
-            out/kernel/System.map
-            out/kernel-modules/
-          retention-days: 14
-
       - name: Require a flashable test kernel
         run: |
           set -euo pipefail
           test -f out/artifact/boot.7z || {
-            echo "::error::no boot.img: the device support is not in liuqin/queue yet" >&2
+            echo "::error::no boot.img: the boot assembly did not produce an image" >&2
             echo "a test kernel has to boot the tablet, so a run without boot.img is not useful" >&2
             exit 1
           }
@@ -271,6 +195,5 @@ jobs:
       - name: Report
         run: |
           set -euo pipefail
-          printf 'kernel release: %s\n' "$(cat out/kernel-modules/kernel.release)"
-          printf 'modules: %s\n' "$(grep -c '\.ko' out/kernel-modules/modules.manifest)"
+          printf 'kernel release: %s\n' "$(cat out/kernel/include/config/kernel.release)"
           ls -lh out/artifact
