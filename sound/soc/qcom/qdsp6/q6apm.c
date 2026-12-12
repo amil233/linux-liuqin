@@ -38,10 +38,12 @@ static void q6apm_clear_global(struct q6apm *apm)
 	mutex_unlock(&g_apm_lock);
 }
 
-int q6apm_send_cmd_sync(struct q6apm *apm, const struct gpr_pkt *pkt,
+int q6apm_send_cmd_sync(struct q6apm *apm, struct gpr_pkt *pkt,
 			uint32_t rsp_opcode)
 {
 	gpr_device_t *gdev = apm->gdev;
+
+	pkt->hdr.dest_domain = audioreach_gpr_dest_domain(gdev);
 
 	return audioreach_send_cmd_sync(&gdev->dev, gdev, &apm->result, &apm->lock,
 					NULL, &apm->wait, pkt, rsp_opcode);
@@ -534,6 +536,8 @@ int q6apm_write_async(struct q6apm_graph *graph, uint32_t len, uint32_t msw_ts,
 
 	mutex_unlock(&graph->lock);
 
+	pkt->hdr.dest_domain = audioreach_gpr_dest_domain(graph->apm->gdev);
+
 	return gpr_send_port_pkt(graph->port, pkt);
 }
 EXPORT_SYMBOL_GPL(q6apm_write_async);
@@ -567,6 +571,8 @@ int q6apm_read(struct q6apm_graph *graph)
 		port->dsp_buf = 0;
 
 	mutex_unlock(&graph->lock);
+
+	pkt->hdr.dest_domain = audioreach_gpr_dest_domain(graph->apm->gdev);
 
 	return gpr_send_port_pkt(graph->port, pkt);
 }
@@ -909,7 +915,7 @@ static int apm_probe(gpr_device_t *gdev)
 	struct q6apm *apm;
 	int ret;
 
-	apm = devm_kzalloc(dev, sizeof(*apm), GFP_KERNEL);
+	apm = devm_kzalloc_obj(dev, *apm);
 	if (!apm)
 		return -ENOMEM;
 
