@@ -331,7 +331,7 @@ static int a6xx_hfi_send_perf_table(struct a6xx_gmu *gmu)
 	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
 	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
 	struct a6xx_hfi_msg_perf_table msg = { 0 };
-	int i;
+	int i, ret;
 
 	if (adreno_is_a8xx(adreno_gpu))
 		return a8xx_hfi_send_perf_table(gmu);
@@ -341,7 +341,8 @@ static int a6xx_hfi_send_perf_table(struct a6xx_gmu *gmu)
 
 	for (i = 0; i < gmu->nr_gpu_freqs; i++) {
 		msg.gx_votes[i].vote = gmu->gx_arc_votes[i];
-		msg.gx_votes[i].acd = 0xffffffff;
+		msg.gx_votes[i].acd = gmu->has_gx_cx_votes ?
+			gmu->gx_cx_votes[i] : 0xffffffff;
 		msg.gx_votes[i].freq = gmu->gpu_freqs[i] / 1000;
 	}
 
@@ -350,8 +351,11 @@ static int a6xx_hfi_send_perf_table(struct a6xx_gmu *gmu)
 		msg.cx_votes[i].freq = gmu->gmu_freqs[i] / 1000;
 	}
 
-	return a6xx_hfi_send_msg(gmu, HFI_H2F_MSG_PERF_TABLE, &msg, sizeof(msg),
-		NULL, 0);
+	ret = a6xx_hfi_send_msg(gmu, HFI_H2F_MSG_PERF_TABLE, &msg, sizeof(msg), NULL, 0);
+	if (!ret && gmu->has_gx_cx_votes)
+		dev_info_once(gmu->dev, "GMU acknowledged CX dependencies for %d GPU OPPs\n",
+			      gmu->nr_gpu_freqs - 1);
+	return ret;
 }
 
 static void a6xx_generate_bw_table(const struct a6xx_info *info, struct a6xx_gmu *gmu,
@@ -806,11 +810,11 @@ static int a6xx_hfi_send_bw_table(struct a6xx_gmu *gmu)
 	if (gmu->bw_table)
 		goto send;
 
-	msg = devm_kzalloc_obj(gmu->dev, *msg);
+	msg = devm_kzalloc(gmu->dev, sizeof(*msg), GFP_KERNEL);
 	if (!msg)
 		return -ENOMEM;
 
-	if (a6xx_gmu_scales_bw(gmu))
+	if (info->bcms && gmu->nr_gpu_bws > 1)
 		a6xx_generate_bw_table(info, gmu, msg);
 	else if (adreno_is_a618(adreno_gpu))
 		a618_build_bw_table(msg);
@@ -886,94 +890,6 @@ static int a6xx_hfi_enable_acd(struct a6xx_gmu *gmu)
 	}
 
 	return 0;
-}
-
-static int a6xx_hfi_enable_iff_pclx(struct a6xx_gmu *gmu, const struct a6xx_limits_tbl *limits)
-{
-	struct a6xx_hfi_table_entry *entry;
-	struct a6xx_hfi_table *tbl;
-	size_t entry_size;
-	size_t size;
-	int ret;
-
-	if (!limits)
-		return 0;
-
-	ret = a6xx_hfi_feature_ctrl_msg(gmu, HFI_FEATURE_IFF_PCLX, 1, 0);
-	if (ret) {
-		DRM_DEV_ERROR(gmu->dev, "Unable to enable IFF PCLX (%d)\n", ret);
-		return ret;
-	}
-
-	entry_size = limits->count * sizeof(struct a6xx_hfi_limits_tbl);
-	size = sizeof(*tbl) + sizeof(*entry) + entry_size;
-
-	tbl = kzalloc(size, GFP_KERNEL);
-	if (!tbl)
-		return -ENOMEM;
-
-	tbl->type = HFI_TABLE_LIMITS_MIT;
-	entry = &tbl->entry[0];
-	entry->count = limits->count;
-	entry->stride = sizeof(struct a6xx_hfi_limits_tbl) >> 2;
-
-	memcpy(entry->data, limits->tbl, entry_size);
-
-	ret = a6xx_hfi_send_msg(gmu, HFI_H2F_MSG_TABLE, tbl, size, NULL, 0);
-	if (ret)
-		DRM_DEV_ERROR(gmu->dev, "Unable to send PCLX table (%d)\n", ret);
-
-	kfree(tbl);
-	return ret;
-}
-
-static int a6xx_hfi_enable_clx(struct a6xx_gmu *gmu)
-{
-	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
-	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
-	const struct a6xx_info *info = adreno_gpu->info->a6xx;
-	struct a6xx_hfi_clx_table_v2_cmd cmd = { 0 };
-	int ret;
-
-	if (!info->clx_tbl)
-		return 0;
-
-	ret = a6xx_hfi_feature_ctrl_msg(gmu, HFI_FEATURE_CLX, 1, 0);
-	if (ret) {
-		DRM_DEV_ERROR(gmu->dev, "Unable to enable CLX (%d)\n", ret);
-		return ret;
-	}
-
-	memcpy(&cmd, info->clx_tbl, sizeof(cmd));
-
-	ret = a6xx_hfi_send_msg(gmu, HFI_H2F_MSG_CLX_TBL, &cmd, sizeof(cmd), NULL, 0);
-	if (ret) {
-		DRM_DEV_ERROR(gmu->dev, "Unable to send CLX table (%d)\n", ret);
-		return ret;
-	}
-
-	return a6xx_hfi_enable_iff_pclx(gmu, info->limits_tbl);
-}
-
-static int a6xx_hfi_send_thinmem_config(struct a6xx_gmu *gmu)
-{
-	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
-	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
-	const struct a6xx_info *info = adreno_gpu->info->a6xx;
-	u32 data;
-	int ret;
-
-	if (!info->thinmem_config)
-		return 0;
-
-	/* Bits [7:4] contain the thinmem_cfg data. */
-	data = FIELD_PREP(GENMASK(7, 4), info->thinmem_config);
-
-	ret = a6xx_hfi_feature_ctrl_msg(gmu, HFI_FEATURE_THINMEM_CFG, 1, data);
-	if (ret)
-		DRM_DEV_ERROR(gmu->dev, "Unable to send THINMEM_CFG (%d)\n", ret);
-
-	return ret;
 }
 
 static int a6xx_hfi_send_test(struct a6xx_gmu *gmu)
@@ -1077,15 +993,7 @@ int a6xx_hfi_start(struct a6xx_gmu *gmu, int boot_state)
 	if (ret)
 		return ret;
 
-	ret = a6xx_hfi_enable_clx(gmu);
-	if (ret)
-		return ret;
-
 	ret = a6xx_hfi_enable_ifpc(gmu);
-	if (ret)
-		return ret;
-
-	ret = a6xx_hfi_send_thinmem_config(gmu);
 	if (ret)
 		return ret;
 

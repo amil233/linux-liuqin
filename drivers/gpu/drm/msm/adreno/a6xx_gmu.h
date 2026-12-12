@@ -77,7 +77,6 @@ struct a6xx_gmu {
 
 	struct device *gxpd;
 	struct device *cxpd;
-	struct device *gmu_mxpd;
 
 	int idle_level;
 
@@ -100,6 +99,8 @@ struct a6xx_gmu {
 	unsigned long gpu_freqs[GMU_MAX_GX_FREQS];
 	u32 gx_arc_votes[GMU_MAX_GX_FREQS];
 	u32 dep_arc_votes[GMU_MAX_GX_FREQS];
+	u32 gx_cx_votes[GMU_MAX_GX_FREQS];
+	bool has_gx_cx_votes;
 	struct a6xx_hfi_acd_table acd_table;
 
 	int nr_gpu_bws;
@@ -239,7 +240,6 @@ bool a6xx_gmu_gx_is_on(struct adreno_gpu *adreno_gpu);
 bool a7xx_gmu_gx_is_on(struct adreno_gpu *adreno_gpu);
 bool a8xx_gmu_gx_is_on(struct adreno_gpu *adreno_gpu);
 bool a6xx_gmu_sptprac_is_on(struct a6xx_gmu *gmu);
-bool a6xx_gmu_scales_bw(struct a6xx_gmu *gmu);
 void a6xx_sptprac_disable(struct a6xx_gmu *gmu);
 int a6xx_sptprac_enable(struct a6xx_gmu *gmu);
 

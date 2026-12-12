@@ -900,6 +900,7 @@ static int cs_dsp_coeff_read_ctrl_raw(struct cs_dsp_coeff_ctl *ctl,
 	return 0;
 }
 
+
 /**
  * cs_dsp_coeff_read_ctrl() - Reads the given coefficient control into the given buffer
  * @ctl: pointer to coefficient control
@@ -2972,6 +2973,7 @@ err:
 		dsp->ops->stop_core(dsp);
 	if (dsp->ops->disable_core)
 		dsp->ops->disable_core(dsp);
+	dsp->running = false;
 	mutex_unlock(&dsp->pwr_lock);
 
 	return ret;
@@ -3513,7 +3515,7 @@ EXPORT_SYMBOL_NS_GPL(cs_dsp_chunk_write, "FW_CS_DSP");
  *
  * As cs_dsp_chunk_write only writes data when a whole DSP word is ready to
  * be written out it is possible that some data will remain in the cache, this
- * function will pad that data with zeros up to a whole DSP word and write out.
+ * function will pad that data with zeros upto a whole DSP word and write out.
  *
  * Return: Zero for success, a negative number on error.
  */
@@ -3614,7 +3616,7 @@ static int cs_dsp_populate_wseq(struct cs_dsp *dsp, struct cs_dsp_wseq *wseq)
 	chunk = cs_dsp_chunk(words, wseq->ctl->len);
 
 	while (!cs_dsp_chunk_end(&chunk)) {
-		op = devm_kzalloc_obj(dsp->dev, *op);
+		op = devm_kzalloc(dsp->dev, sizeof(*op), GFP_KERNEL);
 		if (!op) {
 			ret = -ENOMEM;
 			goto err_free;
@@ -3744,7 +3746,7 @@ int cs_dsp_wseq_write(struct cs_dsp *dsp, struct cs_dsp_wseq *wseq,
 			return -EINVAL;
 		}
 
-		op_new = devm_kzalloc_obj(dsp->dev, *op_new);
+		op_new = devm_kzalloc(dsp->dev, sizeof(*op_new), GFP_KERNEL);
 		if (!op_new)
 			return -ENOMEM;
 

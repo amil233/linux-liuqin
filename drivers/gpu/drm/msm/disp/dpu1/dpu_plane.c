@@ -948,9 +948,18 @@ static int dpu_plane_split(struct drm_plane *plane,
 		DPU_DEBUG_PLANE(pdpu, "Got clip src:" DRM_RECT_FMT " dst: " DRM_RECT_FMT "\n",
 				DRM_RECT_ARG(&pipe_cfg->src_rect), DRM_RECT_ARG(&pipe_cfg->dst_rect));
 
-		/* Split wide rect into 2 rect */
+		/*
+		 * Split wide rect into 2 rect. Each pipe feeds a single layer
+		 * mixer of the mixer pair assigned to this stage, so a rect
+		 * that is still as wide as the whole stage window has to be
+		 * split as well, to give every mixer of the pair its own rect.
+		 * In the quad-pipe topology (num_lm > 2) the stage window is
+		 * one mixer pair, i.e. twice the width of a single mixer.
+		 */
 		if ((drm_rect_width(&pipe_cfg->src_rect) > max_linewidth) ||
-		     _dpu_plane_calc_clk(mode, pipe_cfg) > max_mdp_clk_rate) {
+		    drm_rect_width(&pipe_cfg->dst_rect) >
+			drm_rect_width(&mixer_rect) / PIPES_PER_STAGE ||
+		    _dpu_plane_calc_clk(mode, pipe_cfg) > max_mdp_clk_rate) {
 
 			if (drm_rect_width(&pipe_cfg->src_rect) > 2 * max_linewidth) {
 				DPU_DEBUG_PLANE(pdpu, "invalid src " DRM_RECT_FMT " line:%u\n",
@@ -1728,28 +1737,32 @@ static void dpu_plane_atomic_print_state(struct drm_printer *p,
 	}
 }
 
-static struct drm_plane_state *dpu_plane_create_state(struct drm_plane *plane)
+static void dpu_plane_reset(struct drm_plane *plane)
 {
 	struct dpu_plane *pdpu;
 	struct dpu_plane_state *pstate;
 
 	if (!plane) {
 		DPU_ERROR("invalid plane\n");
-		return ERR_PTR(-EINVAL);
+		return;
 	}
 
 	pdpu = to_dpu_plane(plane);
 	DPU_DEBUG_PLANE(pdpu, "\n");
 
+	/* remove previous state, if present */
+	if (plane->state) {
+		dpu_plane_destroy_state(plane, plane->state);
+		plane->state = NULL;
+	}
+
 	pstate = kzalloc_obj(*pstate);
 	if (!pstate) {
 		DPU_ERROR_PLANE(pdpu, "failed to allocate state\n");
-		return ERR_PTR(-ENOMEM);
+		return;
 	}
 
-	__drm_atomic_helper_plane_state_init(&pstate->base, plane);
-
-	return &pstate->base;
+	__drm_atomic_helper_plane_reset(plane, &pstate->base);
 }
 
 #ifdef CONFIG_DEBUG_FS
@@ -1792,7 +1805,7 @@ static bool dpu_plane_format_mod_supported(struct drm_plane *plane,
 static const struct drm_plane_funcs dpu_plane_funcs = {
 		.update_plane = drm_atomic_helper_update_plane,
 		.disable_plane = drm_atomic_helper_disable_plane,
-		.atomic_create_state = dpu_plane_create_state,
+		.reset = dpu_plane_reset,
 		.atomic_duplicate_state = dpu_plane_duplicate_state,
 		.atomic_destroy_state = dpu_plane_destroy_state,
 		.atomic_print_state = dpu_plane_atomic_print_state,

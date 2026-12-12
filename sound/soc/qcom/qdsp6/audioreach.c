@@ -152,6 +152,30 @@ struct apm_i2s_module_intf_cfg {
 
 #define APM_I2S_INTF_CFG_PSIZE ALIGN(sizeof(struct apm_i2s_module_intf_cfg), 8)
 
+struct apm_tdm_module_intf_cfg {
+	struct apm_module_param_data param_data;
+	struct param_id_tdm_intf_cfg cfg;
+} __packed;
+
+#define APM_TDM_INTF_CFG_PSIZE ALIGN(sizeof(struct apm_tdm_module_intf_cfg), 8)
+
+struct apm_tdm_module_lane_cfg {
+	struct apm_module_param_data param_data;
+	struct param_id_tdm_lane_cfg cfg;
+} __packed;
+
+#define APM_TDM_LANE_CFG_PSIZE ALIGN(sizeof(struct apm_tdm_module_lane_cfg), 8)
+
+struct apm_module_hw_intf_clk_cfg {
+	struct apm_module_param_data param_data;
+	struct param_id_hw_intf_clk_cfg cfg;
+} __packed;
+
+#define APM_HW_INTF_CLK_CFG_PSIZE ALIGN(sizeof(struct apm_module_hw_intf_clk_cfg), 8)
+
+static_assert(sizeof(struct param_id_tdm_intf_cfg) == 28);
+static_assert(sizeof(struct param_id_tdm_lane_cfg) == 4);
+static_assert(sizeof(struct param_id_hw_intf_clk_cfg) == 16);
 struct apm_audio_if_module_intf_cfg {
 	struct apm_module_param_data param_data;
 	struct param_id_audio_if_intf_cfg cfg;
@@ -593,10 +617,10 @@ EXPORT_SYMBOL_GPL(audioreach_alloc_graph_pkt);
 int audioreach_send_cmd_sync(struct device *dev, gpr_device_t *gdev,
 			     struct gpr_ibasic_rsp_result_t *result, struct mutex *cmd_lock,
 			     gpr_port_t *port, wait_queue_head_t *cmd_wait,
-			     struct gpr_pkt *pkt, uint32_t rsp_opcode)
+			     const struct gpr_pkt *pkt, uint32_t rsp_opcode)
 {
 
-	struct gpr_hdr *hdr = &pkt->hdr;
+	const struct gpr_hdr *hdr = &pkt->hdr;
 	int rc;
 
 	mutex_lock(cmd_lock);
@@ -636,11 +660,9 @@ err:
 }
 EXPORT_SYMBOL_GPL(audioreach_send_cmd_sync);
 
-int audioreach_graph_send_cmd_sync(struct q6apm_graph *graph, struct gpr_pkt *pkt,
+int audioreach_graph_send_cmd_sync(struct q6apm_graph *graph, const struct gpr_pkt *pkt,
 				   uint32_t rsp_opcode)
 {
-
-	pkt->hdr.dest_domain = audioreach_gpr_dest_domain(graph->apm->gdev);
 
 	return audioreach_send_cmd_sync(graph->dev, NULL,  &graph->result, &graph->lock,
 					graph->port, &graph->cmd_wait, pkt, rsp_opcode);
@@ -996,8 +1018,6 @@ int audioreach_compr_set_param(struct q6apm_graph *graph,
 	if (rc)
 		return rc;
 
-	pkt->hdr.dest_domain = audioreach_gpr_dest_domain(graph->apm->gdev);
-
 	return gpr_send_port_pkt(graph->port, pkt);
 }
 EXPORT_SYMBOL_GPL(audioreach_compr_set_param);
@@ -1068,6 +1088,136 @@ static int audioreach_i2s_set_media_format(struct q6apm_graph *graph,
 	fs_cfg->frame_size_factor = 1;
 
 	return q6apm_send_cmd_sync(graph->apm, pkt, 0);
+}
+
+/*
+ * This is a deliberately narrow, silent diagnostic for the exact liuqin
+ * Forte graph.  The parameter IDs and packed layouts are the AudioReach SPF
+ * PCM/TDM API.  The values below are the four-channel TDM sink tuple reached
+ * through Forte MTKT/MTLU/MTDE/MTDO and CSLU/CDLU/CDDE/CDDO into POOL; they
+ * are not translated from the unrelated legacy AFE_PARAM_ID_TDM_CONFIG ABI.
+ */
+static int audioreach_tdm_set_media_format(struct q6apm_graph *graph,
+					   const struct audioreach_module *module,
+					   const struct audioreach_module_config *cfg)
+{
+	struct apm_module_hw_intf_clk_cfg *clk_cfg;
+	struct apm_module_frame_size_factor_cfg *fs_cfg;
+	struct apm_tdm_module_intf_cfg *intf_cfg;
+	struct apm_tdm_module_lane_cfg *lane_cfg;
+	struct apm_module_hw_ep_mf_cfg *hw_cfg;
+	struct apm_module_param_data *param_data;
+	const int intf_sz = APM_TDM_INTF_CFG_PSIZE;
+	const int ep_sz = APM_HW_EP_CFG_PSIZE;
+	const int fs_sz = APM_FS_CFG_PSIZE;
+	const int lane_sz = APM_TDM_LANE_CFG_PSIZE;
+	const int clk_sz = APM_HW_INTF_CLK_CFG_PSIZE;
+	const int payload_size = intf_sz + ep_sz + fs_sz + lane_sz + clk_sz;
+	struct gpr_pkt *pkt;
+	void *p;
+	int rc;
+
+	/*
+	 * Refuse every tuple except the exact speaker wire format the board
+	 * DTS and the topology describe.
+	 */
+	if (cfg->sample_rate != 48000 || cfg->bit_width != 24 ||
+	    cfg->num_channels != 4 || cfg->slot_mask != 0x0f ||
+	    cfg->nslots_per_frame != 4 || cfg->slot_width != 32) {
+		dev_err(graph->apm->dev,
+			"tdm: refusing rate %u width %u ch %u mask %#x slots %u slot_width %u\n",
+			cfg->sample_rate, cfg->bit_width, cfg->num_channels,
+			cfg->slot_mask, cfg->nslots_per_frame, cfg->slot_width);
+		return -EINVAL;
+	}
+
+	pkt = audioreach_alloc_apm_cmd_pkt(payload_size, APM_CMD_SET_CFG, 0);
+	if (IS_ERR(pkt))
+		return PTR_ERR(pkt);
+
+	p = (void *)pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE;
+	intf_cfg = p;
+	param_data = &intf_cfg->param_data;
+	param_data->module_instance_id = module->instance_id;
+	param_data->param_id = PARAM_ID_TDM_INTF_CFG;
+	param_data->param_size = sizeof(intf_cfg->cfg);
+	/*
+	 * Fixed encoding of the legacy TDM sink (0x0700100e).  The board
+	 * topology is authored with the AUDIO_IF_SINK macros and its module
+	 * id is rewritten to this older module because this ADSP firmware has
+	 * no AUDIO_IF_SINK, and the two modules do not share the meaning of
+	 * the interface tokens: lpaif type, interface index, output enable,
+	 * sync mode, sync pulse polarity and lane mask are all encoded
+	 * differently.  Forwarding the tokens verbatim makes the DSP answer
+	 * APM_CMD_SET_CFG with status 1, which surfaces as a bare -EINVAL
+	 * from prepare().  Keep the legacy encoding; the wire format below is
+	 * still the negotiated one and the guard above pins it.
+	 */
+	intf_cfg->cfg.lpaif_type = 0;
+	intf_cfg->cfg.intf_idx = 2;
+	intf_cfg->cfg.sync_src = 1;
+	intf_cfg->cfg.ctrl_data_out_enable = 1;
+	intf_cfg->cfg.slot_mask = cfg->slot_mask;
+	intf_cfg->cfg.nslots_per_frame = (u16)cfg->nslots_per_frame;
+	intf_cfg->cfg.slot_width = (u16)cfg->slot_width;
+	intf_cfg->cfg.sync_mode = 0;
+	intf_cfg->cfg.ctrl_invert_sync_pulse = 0;
+	intf_cfg->cfg.ctrl_sync_data_delay = 1;
+
+	p += intf_sz;
+	hw_cfg = p;
+	param_data = &hw_cfg->param_data;
+	param_data->module_instance_id = module->instance_id;
+	param_data->param_id = PARAM_ID_HW_EP_MF_CFG;
+	param_data->param_size = sizeof(hw_cfg->mf);
+	hw_cfg->mf.sample_rate = cfg->sample_rate;
+	hw_cfg->mf.bit_width = cfg->bit_width;
+	hw_cfg->mf.num_channels = cfg->num_channels;
+	hw_cfg->mf.data_format = DATA_FORMAT_FIXED_POINT;
+
+	p += ep_sz;
+	fs_cfg = p;
+	param_data = &fs_cfg->param_data;
+	param_data->module_instance_id = module->instance_id;
+	param_data->param_id = PARAM_ID_HW_EP_FRAME_SIZE_FACTOR;
+	param_data->param_size = sizeof(fs_cfg->frame_size_factor);
+	fs_cfg->frame_size_factor = 1;
+
+	p += fs_sz;
+	lane_cfg = p;
+	param_data = &lane_cfg->param_data;
+	param_data->module_instance_id = module->instance_id;
+	param_data->param_id = PARAM_ID_TDM_LANE_CFG;
+	param_data->param_size = sizeof(lane_cfg->cfg);
+	lane_cfg->cfg.lane_mask = 2;
+
+	p += lane_sz;
+	clk_cfg = p;
+	param_data = &clk_cfg->param_data;
+	param_data->module_instance_id = module->instance_id;
+	param_data->param_id = PARAM_ID_HW_INTF_CLK_CFG;
+	param_data->param_size = sizeof(clk_cfg->cfg);
+	clk_cfg->cfg.clock_attri = 4;
+
+	/*
+	 * Bring-up aid: a rejected packet only yields a bare -EINVAL, so print
+	 * the interface tuple actually put on the wire.  Demote to dev_dbg once
+	 * the speaker path is verified.
+	 */
+	dev_info(graph->apm->dev,
+		 "tdm: sink cfg: lpaif %u idx %u sync_src %u oe %u mask %#x slots %u width %u sync_mode %u invert %u delay %u lane %#x fmt %u\n",
+		 intf_cfg->cfg.lpaif_type, intf_cfg->cfg.intf_idx,
+		 intf_cfg->cfg.sync_src, intf_cfg->cfg.ctrl_data_out_enable,
+		 intf_cfg->cfg.slot_mask, intf_cfg->cfg.nslots_per_frame,
+		 intf_cfg->cfg.slot_width, intf_cfg->cfg.sync_mode,
+		 intf_cfg->cfg.ctrl_invert_sync_pulse,
+		 intf_cfg->cfg.ctrl_sync_data_delay, lane_cfg->cfg.lane_mask,
+		 hw_cfg->mf.data_format);
+
+	rc = q6apm_send_cmd_sync(graph->apm, pkt, 0);
+	kfree(pkt);
+
+	return rc;
 }
 
 static int audioreach_audio_if_set_media_format(struct q6apm_graph *graph,
@@ -1215,7 +1365,8 @@ static int audioreach_pcm_set_media_format(struct q6apm_graph *graph,
 	media_cfg->endianness = PCM_LITTLE_ENDIAN;
 	media_cfg->interleaved = module->interleave_type;
 	media_cfg->num_channels = mcfg->num_channels;
-	media_cfg->q_factor = mcfg->bit_width - 1;
+	/* SPF post-processing uses unpacked Q27 for 24-bit playback. */
+	media_cfg->q_factor = mcfg->bit_width == 24 ? 27 : mcfg->bit_width - 1;
 	/*
 	 * bit_width is the number of valid bits in a sample, bits_per_sample
 	 * the size of the container it is stored in. S24_LE keeps 24 valid
@@ -1503,6 +1654,13 @@ int audioreach_set_media_format(struct q6apm_graph *graph,
 	case MODULE_ID_I2S_SINK:
 		rc = audioreach_i2s_set_media_format(graph, module, cfg);
 		break;
+	case MODULE_ID_AUDIO_IF_SOURCE:
+	case MODULE_ID_AUDIO_IF_SINK:
+		rc = audioreach_audio_if_set_media_format(graph, module, cfg);
+		break;
+	case MODULE_ID_TDM_SINK:
+		rc = audioreach_tdm_set_media_format(graph, module, cfg);
+		break;
 	case MODULE_ID_WR_SHARED_MEM_EP:
 	case MODULE_ID_SH_MEM_PULL_MODE:
 		rc = audioreach_shmem_set_media_format(graph, module, cfg);
@@ -1536,10 +1694,6 @@ int audioreach_set_media_format(struct q6apm_graph *graph,
 		rc = audioreach_speaker_protection_vi(graph, module, cfg);
 		if (!rc)
 			rc = audioreach_module_enable(graph, module, true);
-		break;
-	case MODULE_ID_AUDIO_IF_SOURCE:
-	case MODULE_ID_AUDIO_IF_SINK:
-		rc = audioreach_audio_if_set_media_format(graph, module, cfg);
 		break;
 
 	default:
@@ -1618,8 +1772,6 @@ int audioreach_shared_memory_send_eos(struct q6apm_graph *graph)
 	eos = (void *)pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE;
 
 	eos->policy = WR_SH_MEM_EP_EOS_POLICY_LAST;
-
-	pkt->hdr.dest_domain = audioreach_gpr_dest_domain(graph->apm->gdev);
 
 	return gpr_send_port_pkt(graph->port, pkt);
 }
