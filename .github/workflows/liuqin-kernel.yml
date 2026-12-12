@@ -85,7 +85,7 @@ jobs:
           # adds its Kconfig entry.
           assert_option() {
             sym=${1%%=*}; sym=${sym#CONFIG_}
-            if grep -rqE "^config +$sym$" --include=Kconfig* .; then
+            if grep -rqE "^config +$sym$" --include=Kconfig* "$tree"; then
               grep -qxF "$1" "$out/.config" || {
                 echo "the configuration lost: $1" >&2; exit 1; }
             else
