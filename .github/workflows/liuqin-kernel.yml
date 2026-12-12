@@ -25,7 +25,7 @@ jobs:
         with:
           path: linux
           persist-credentials: false
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Check out the integration tools and device inputs
         uses: actions/checkout@v4
@@ -106,7 +106,7 @@ jobs:
           set -euo pipefail
           tree=$GITHUB_WORKSPACE/linux
           out=$GITHUB_WORKSPACE/out/kernel
-          localversion="-liuqin-test"
+          localversion="-liuqin-test-g$(git -C "$tree" rev-parse --short=12 HEAD)"
           targets=(Image modules)
           if [ -f "$tree/arch/arm64/boot/dts/qcom/sm8475-xiaomi-liuqin.dts" ]; then
             targets+=(qcom/sm8475-xiaomi-liuqin.dtb)
