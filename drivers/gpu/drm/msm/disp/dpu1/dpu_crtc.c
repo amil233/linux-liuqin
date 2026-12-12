@@ -200,7 +200,7 @@ static int dpu_crtc_get_lm_crc(struct drm_crtc *crtc,
 		struct dpu_crtc_state *crtc_state)
 {
 	struct dpu_crtc_mixer *m;
-	u32 crcs[CRTC_DUAL_MIXERS];
+	u32 crcs[CRTC_QUAD_MIXERS];
 
 	int rc = 0;
 	int i;
@@ -1140,17 +1140,17 @@ end:
 	DPU_ATRACE_END("crtc_commit");
 }
 
-static struct drm_crtc_state *dpu_crtc_create_state(struct drm_crtc *crtc)
+static void dpu_crtc_reset(struct drm_crtc *crtc)
 {
-	struct dpu_crtc_state *cstate;
+	struct dpu_crtc_state *cstate = kzalloc_obj(*cstate);
 
-	cstate = kzalloc_obj(*cstate);
-	if (!cstate)
-		return ERR_PTR(-ENOMEM);
+	if (crtc->state)
+		dpu_crtc_destroy_state(crtc, crtc->state);
 
-	__drm_atomic_helper_crtc_state_init(&cstate->base, crtc);
-
-	return &cstate->base;
+	if (cstate)
+		__drm_atomic_helper_crtc_reset(crtc, &cstate->base);
+	else
+		__drm_atomic_helper_crtc_reset(crtc, NULL);
 }
 
 /**
@@ -1411,6 +1411,15 @@ static struct msm_display_topology dpu_crtc_get_topology(
 	 *
 	 * For non-DSC CWB usecases, have the num_lm be decided by the
 	 * (mode->hdisplay > MAX_HDISPLAY_SPLIT) check.
+	 *
+	 * Note: upstream deliberately does not enable the 4:4:2 quad-pipe
+	 * topology (4 LM / 4 DSC) for bonded dual-DSI DSC panels: that was
+	 * reverted in da9168d8ef1c ("Revert drm/msm/dpu: Enable quad-pipe
+	 * for DSC and dual-DSI case") as broken for this exact scenario, and
+	 * has not been re-enabled since.  Keep the 2 LM / 2 DSC topology for
+	 * this panel, which matches the vendor qcom,display-topology
+	 * <2 2 2> and all of our lit boots; the virtual-plane SSPP
+	 * allocation machinery still applies to it.
 	 */
 
 	if (topology.num_intf == 2 && !topology.cwb_enabled)
@@ -1843,7 +1852,7 @@ static int dpu_crtc_late_register(struct drm_crtc *crtc)
 static const struct drm_crtc_funcs dpu_crtc_funcs = {
 	.set_config = drm_atomic_helper_set_config,
 	.page_flip = drm_atomic_helper_page_flip,
-	.atomic_create_state = dpu_crtc_create_state,
+	.reset = dpu_crtc_reset,
 	.atomic_duplicate_state = dpu_crtc_duplicate_state,
 	.atomic_destroy_state = dpu_crtc_destroy_state,
 	.atomic_print_state = dpu_crtc_atomic_print_state,

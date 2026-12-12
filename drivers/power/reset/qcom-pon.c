@@ -11,9 +11,14 @@
 #include <linux/reboot.h>
 #include <linux/reboot-mode.h>
 #include <linux/regmap.h>
-#include <linux/spmi.h>
 
 #define PON_SOFT_RB_SPARE		0x8f
+
+#define PON_GEN3_PS_HOLD_RST_CTL		0x52
+#define PON_GEN3_PS_HOLD_RST_CTL2	0x53
+#define PON_GEN3_PS_HOLD_ENABLE		BIT(7)
+#define PON_GEN3_PS_HOLD_TYPE_MASK	GENMASK(3, 0)
+#define PON_GEN3_PS_HOLD_TYPE_WARM_RESET	0x1
 
 #define GEN1_REASON_SHIFT		2
 #define GEN2_REASON_SHIFT		1
@@ -23,9 +28,71 @@
 struct qcom_pon {
 	struct device *dev;
 	struct regmap *regmap;
+	u32 baseaddr;
+	u32 pbs_baseaddr;
 	struct reboot_mode_driver reboot_mode;
+	struct notifier_block reboot_nb;
 	long reason_shift;
 };
+
+static int qcom_pon_gen3_reboot_notify(struct notifier_block *nb,
+				       unsigned long action, void *data)
+{
+	struct qcom_pon *pon = container_of(nb, struct qcom_pon, reboot_nb);
+	const char *cmd = data;
+	bool reset_disabled = false;
+	int enable_ret;
+	int ret;
+
+	if (action != SYS_RESTART || !cmd ||
+	    (strcmp(cmd, "bootloader") && strcmp(cmd, "recovery")))
+		return NOTIFY_DONE;
+
+	ret = regmap_update_bits(pon->regmap,
+				 pon->pbs_baseaddr + PON_GEN3_PS_HOLD_RST_CTL2,
+				 PON_GEN3_PS_HOLD_ENABLE, 0);
+	if (ret)
+		goto err;
+	reset_disabled = true;
+
+	/* The vendor sequence waits for at least ten PMIC sleep-clock cycles. */
+	usleep_range(500, 750);
+
+	ret = regmap_update_bits(pon->regmap,
+				 pon->pbs_baseaddr + PON_GEN3_PS_HOLD_RST_CTL,
+				 PON_GEN3_PS_HOLD_TYPE_MASK,
+				 PON_GEN3_PS_HOLD_TYPE_WARM_RESET);
+	if (ret)
+		goto restore_enable;
+
+	ret = regmap_update_bits(pon->regmap,
+				 pon->pbs_baseaddr + PON_GEN3_PS_HOLD_RST_CTL2,
+				 PON_GEN3_PS_HOLD_ENABLE,
+				 PON_GEN3_PS_HOLD_ENABLE);
+	if (ret)
+		goto err;
+	reset_disabled = false;
+
+	dev_info(pon->dev, "configured warm PS_HOLD reset for %s\n", cmd);
+	return NOTIFY_DONE;
+
+restore_enable:
+	enable_ret = regmap_update_bits(pon->regmap,
+					pon->pbs_baseaddr + PON_GEN3_PS_HOLD_RST_CTL2,
+					PON_GEN3_PS_HOLD_ENABLE,
+					PON_GEN3_PS_HOLD_ENABLE);
+	if (enable_ret)
+		dev_err(pon->dev,
+			"failed to restore PS_HOLD reset enable for %s: %d\n",
+			cmd, enable_ret);
+	else
+		reset_disabled = false;
+err:
+	dev_err(pon->dev,
+		"failed to configure warm PS_HOLD reset for %s: %d%s\n",
+		cmd, ret, reset_disabled ? "; reset remains disabled" : "");
+	return NOTIFY_DONE;
+}
 
 static int qcom_pon_reboot_mode_write(struct reboot_mode_driver *reboot,
 				    unsigned int magic)
@@ -35,7 +102,7 @@ static int qcom_pon_reboot_mode_write(struct reboot_mode_driver *reboot,
 	int ret;
 
 	ret = regmap_update_bits(pon->regmap,
-				 PON_SOFT_RB_SPARE,
+				 pon->baseaddr + PON_SOFT_RB_SPARE,
 				 GENMASK(7, pon->reason_shift),
 				 magic << pon->reason_shift);
 	if (ret < 0)
@@ -46,40 +113,26 @@ static int qcom_pon_reboot_mode_write(struct reboot_mode_driver *reboot,
 
 static int qcom_pon_probe(struct platform_device *pdev)
 {
-	struct regmap_config qcom_pon_regmap_config = {
-		.reg_bits = 16,
-		.val_bits = 8,
-		.max_register = 0xff,
-		.fast_io = true,
-	};
-	struct device *dev = &pdev->dev;
-	struct spmi_subdevice *sub_sdev;
-	struct spmi_device *sparent;
 	struct qcom_pon *pon;
 	long reason_shift;
 	int error;
 
-	pon = devm_kzalloc_obj(&pdev->dev, *pon);
+	pon = devm_kzalloc(&pdev->dev, sizeof(*pon), GFP_KERNEL);
 	if (!pon)
 		return -ENOMEM;
 
 	pon->dev = &pdev->dev;
 
-	sparent = spmi_get_parent_spmi_device(dev);
-	if (!sparent)
+	pon->regmap = dev_get_regmap(pdev->dev.parent, NULL);
+	if (!pon->regmap) {
+		dev_err(&pdev->dev, "failed to locate regmap\n");
 		return -ENODEV;
+	}
 
-	sub_sdev = devm_spmi_subdevice_alloc_and_add(dev, sparent);
-	if (IS_ERR(sub_sdev))
-		return PTR_ERR(sub_sdev);
-
-	error = device_property_read_u32(dev, "reg", &qcom_pon_regmap_config.reg_base);
+	error = of_property_read_u32(pdev->dev.of_node, "reg",
+				     &pon->baseaddr);
 	if (error)
 		return error;
-
-	pon->regmap = devm_regmap_init_spmi_ext(&sub_sdev->sdev, &qcom_pon_regmap_config);
-	if (IS_ERR(pon->regmap))
-		return PTR_ERR(pon->regmap);
 
 	reason_shift = (long)of_device_get_match_data(&pdev->dev);
 
@@ -92,6 +145,31 @@ static int qcom_pon_probe(struct platform_device *pdev)
 			dev_err(&pdev->dev, "can't register reboot mode\n");
 			return error;
 		}
+	}
+
+	if (of_device_is_compatible(pdev->dev.of_node, "qcom,pmk8350-pon")) {
+		int pbs_index;
+
+		pbs_index = of_property_match_string(pdev->dev.of_node,
+						     "reg-names", "pbs");
+		if (pbs_index < 0)
+			return dev_err_probe(&pdev->dev, pbs_index,
+					     "failed to find PBS PON register\n");
+
+		error = of_property_read_u32_index(pdev->dev.of_node, "reg",
+						   pbs_index,
+						   &pon->pbs_baseaddr);
+		if (error)
+			return dev_err_probe(&pdev->dev, error,
+					     "failed to read PBS PON register\n");
+
+		pon->reboot_nb.notifier_call = qcom_pon_gen3_reboot_notify;
+		pon->reboot_nb.priority = 192;
+		error = devm_register_reboot_notifier(&pdev->dev,
+						      &pon->reboot_nb);
+		if (error)
+			return dev_err_probe(&pdev->dev, error,
+					     "failed to register Gen3 restart notifier\n");
 	}
 
 	platform_set_drvdata(pdev, pon);
@@ -120,4 +198,3 @@ module_platform_driver(qcom_pon_driver);
 
 MODULE_DESCRIPTION("Qualcomm Power On driver");
 MODULE_LICENSE("GPL v2");
-MODULE_IMPORT_NS("SPMI");

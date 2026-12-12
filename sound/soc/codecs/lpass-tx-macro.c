@@ -602,7 +602,7 @@ static const struct regmap_config tx_regmap_config = {
 	.reg_bits = 16,
 	.val_bits = 32,
 	.reg_stride = 4,
-	.cache_type = REGCACHE_MAPLE,
+	.cache_type = REGCACHE_FLAT,
 	.max_register = TX_MAX_OFFSET,
 	.reg_defaults = tx_defaults,
 	.num_reg_defaults = ARRAY_SIZE(tx_defaults),
@@ -2210,8 +2210,8 @@ static int tx_macro_register_mclk_output(struct tx_macro *tx)
 	struct device *dev = tx->dev;
 	const char *parent_clk_name = NULL;
 	const char *clk_name = "lpass-tx-mclk";
-	struct clk_init_data init = {};
 	struct clk_hw *hw;
+	struct clk_init_data init;
 	int ret;
 
 	if (tx->npl)
@@ -2252,7 +2252,7 @@ static int tx_macro_probe(struct platform_device *pdev)
 	void __iomem *base;
 	int ret, reg;
 
-	tx = devm_kzalloc_obj(dev, *tx);
+	tx = devm_kzalloc(dev, sizeof(*tx), GFP_KERNEL);
 	if (!tx)
 		return -ENOMEM;
 
@@ -2328,12 +2328,8 @@ static int tx_macro_probe(struct platform_device *pdev)
 	if (ret)
 		goto err;
 
-	ret = devm_pm_clk_create(dev);
+	ret = lpass_macro_pm_clk_create(dev);
 	if (ret)
-		goto err;
-
-	ret = of_pm_clk_add_clks(dev);
-	if (ret < 0)
 		goto err;
 
 	pm_runtime_set_autosuspend_delay(dev, 100);

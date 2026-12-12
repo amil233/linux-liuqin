@@ -3,9 +3,9 @@ name: liuqin kernel
 # 设备补丁按 liuqin/queue/list 的顺序先应用，合入上游后从队列删除。
 on:
   push:
-    branches: [liuqin-sm8475-test]
+    branches: [liuqin-7.4-test]
   pull_request:
-    branches: [liuqin-sm8475-test]
+    branches: [liuqin-7.4-test]
   workflow_dispatch:
 permissions:
   contents: read

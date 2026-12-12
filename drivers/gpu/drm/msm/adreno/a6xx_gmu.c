@@ -64,7 +64,13 @@ static irqreturn_t a6xx_hfi_irq(int irq, void *data)
 	struct a6xx_gmu *gmu = data;
 	u32 status;
 
-	status = gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO);
+	/*
+	 * Only clear what this handler deals with: the HFI response (MSGQ) and
+	 * OOB ack bits are polled for, and clearing them here loses the GMU's
+	 * answer to whoever is waiting for it.
+	 */
+	status = gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO) &
+		 A6XX_GMU_GMU2HOST_INTR_INFO_CM3_FAULT;
 	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_CLR, status);
 
 	if (status & A6XX_GMU_GMU2HOST_INTR_INFO_CM3_FAULT) {
@@ -74,13 +80,6 @@ static irqreturn_t a6xx_hfi_irq(int irq, void *data)
 	}
 
 	return IRQ_HANDLED;
-}
-
-bool a6xx_gmu_scales_bw(struct a6xx_gmu *gmu)
-{
-	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
-
-	return a6xx_gpu->base.info->a6xx->bcms && gmu->nr_gpu_bws > 1;
 }
 
 bool a6xx_gmu_sptprac_is_on(struct a6xx_gmu *gmu)
@@ -152,19 +151,6 @@ bool a8xx_gmu_gx_is_on(struct adreno_gpu *adreno_gpu)
 	if (!gmu->initialized)
 		return false;
 
-	/*
-	 * Use the CX_MISC_GFX_PWR_CLK_STATUS register instead of the GMUCX
-	 * register to ensure correct GDSC and clock status reporting even
-	 * when the GMU MX domain is powered off
-	 */
-	if (adreno_is_a850_family(adreno_gpu)) {
-		val = a6xx_cx_misc_read(a6xx_gpu, REG_A8XX_CX_MISC_GFX_PWR_CLK_STATUS);
-
-		return !(val &
-			(A8XX_CX_MISC_GFX_PWR_CLK_STATUS_GX_GDSC_POWER_OFF |
-			 A8XX_CX_MISC_GFX_PWR_CLK_STATUS_GX_CLK_OFF));
-	}
-
 	val = gmu_read(gmu, REG_A8XX_GMU_PWR_CLK_STATUS);
 
 	return !(val &
@@ -176,6 +162,7 @@ void a6xx_gmu_set_freq(struct msm_gpu *gpu, struct dev_pm_opp *opp,
 		       bool suspended)
 {
 	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
+	const struct a6xx_info *info = adreno_gpu->info->a6xx;
 	struct a6xx_gpu *a6xx_gpu = to_a6xx_gpu(adreno_gpu);
 	struct a6xx_gmu *gmu = &a6xx_gpu->gmu;
 	u32 perf_index;
@@ -193,7 +180,7 @@ void a6xx_gmu_set_freq(struct msm_gpu *gpu, struct dev_pm_opp *opp,
 			break;
 
 	/* If enabled, find the corresponding DDR bandwidth index */
-	if (a6xx_gmu_scales_bw(gmu)) {
+	if (info->bcms && gmu->nr_gpu_bws > 1) {
 		unsigned int bw = dev_pm_opp_get_bw(opp, true, 0);
 
 		for (bw_index = 0; bw_index < gmu->nr_gpu_bws - 1; bw_index++) {
@@ -664,7 +651,7 @@ static void a6xx_rpmh_stop(struct a6xx_gmu *gmu)
 	if (!test_and_clear_bit(GMU_STATUS_FW_START, &gmu->status))
 		return;
 
-	if (adreno_is_a840(adreno_gpu) || adreno_is_a850_family(adreno_gpu))
+	if (adreno_is_a840(adreno_gpu))
 		bitmask = BIT(30);
 
 	gmu_write(gmu, REG_A6XX_GMU_RSCC_CONTROL_REQ, 1);
@@ -1247,12 +1234,8 @@ static int a6xx_gmu_secure_init(struct a6xx_gpu *a6xx_gpu)
 			goto done;
 		}
 
-		u32 gpu_req = QCOM_SCM_GPU_ALWAYS_EN_REQ | QCOM_SCM_GPU_TSENSE_EN_REQ;
-
-		if (adreno_gpu->info->a6xx->clx_tbl)
-			gpu_req |= QCOM_SCM_GPU_CLX_EN_REQ;
-
-		ret = qcom_scm_gpu_init_regs(gpu_req);
+		ret = qcom_scm_gpu_init_regs(QCOM_SCM_GPU_ALWAYS_EN_REQ |
+					     QCOM_SCM_GPU_TSENSE_EN_REQ);
 		if (ret) {
 			dev_warn_once(gpu->dev->dev,
 				"SCM call failed\n");
@@ -1364,6 +1347,9 @@ int a6xx_gmu_resume(struct a6xx_gpu *a6xx_gpu)
 	/* Set the bus quota to a reasonable value for boot */
 	a6xx_gmu_set_initial_bw(gpu, gmu);
 
+	/* The mask resets to 0 with the GMU: keep HFI replies off the irq line */
+	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_MASK, ~0);
+
 	/* Enable the GMU interrupt */
 	gmu_write(gmu, REG_A6XX_GMU_AO_HOST_INTERRUPT_CLR, ~0);
 	gmu_write(gmu, REG_A6XX_GMU_AO_HOST_INTERRUPT_MASK, ~A6XX_GMU_IRQ_MASK);
@@ -1384,6 +1370,18 @@ int a6xx_gmu_resume(struct a6xx_gpu *a6xx_gpu)
 		status = GMU_COLD_BOOT;
 	}
 
+	/*
+	 * On the recovery path the CX power domain has been cycled, which can
+	 * clear the CM3's TCM even though the TCM-retention flag read above
+	 * still reports "retained". Taking the warm-boot path in that case
+	 * skips the firmware reload, so the CM3 boots from dead memory and
+	 * never acks the host OOB handshake, leaving the GPU stuck in a
+	 * hang -> recover -> hang loop. Force a cold boot (full firmware
+	 * reload and re-init) whenever we are recovering from a hang.
+	 */
+	if (a6xx_gpu->hung)
+		status = GMU_COLD_BOOT;
+
 	ret = a6xx_gmu_fw_start(gmu, status);
 	if (ret)
 		goto disable_irq;
@@ -1402,10 +1400,6 @@ int a6xx_gmu_resume(struct a6xx_gpu *a6xx_gpu)
 
 	/* Set the GPU to the current freq */
 	a6xx_gmu_set_initial_freq(gpu, gmu);
-
-	/* Clear the boot bus quota to allow GMU-driven BW scaling */
-	if (a6xx_gmu_scales_bw(gmu))
-		dev_pm_opp_set_opp(&gpu->pdev->dev, NULL);
 
 	return 0;
 
@@ -1738,85 +1732,74 @@ static unsigned int a6xx_gmu_get_arc_level(struct device *dev,
 	return val;
 }
 
-static const u16 *a6xx_gmu_rpmh_read_arc(const char *id, size_t *count)
-{
-	const u16 *vals;
-
-	vals = cmd_db_read_aux_data(id, count);
-	if (IS_ERR(vals))
-		return vals;
-
-	*count >>= 1;
-	/* Exclude the trailing zero paddings if there are any */
-	while (*count && !vals[*count - 1])
-		(*count)--;
-
-	if (!*count)
-		return ERR_PTR(-EINVAL);
-
-	return vals;
-}
-
-/*
- * Find the first index in an arc level array whose level is greater than or
- * equal to the target. If no level is high enough, either clamp to the
- * highest available level (@clamp) or fail, dumping the list.
- */
-static int a6xx_gmu_rpmh_arc_index(struct device *dev, const u16 *arc,
-				   size_t arc_count, unsigned int level, bool clamp)
-{
-	int j;
-
-	for (j = 0; j < arc_count; j++) {
-		if (arc[j] >= level)
-			return j;
-	}
-
-	if (clamp)
-		return arc_count - 1;
-
-	DRM_DEV_ERROR(dev, "Level %u not found in the RPMh list\n", level);
-	DRM_DEV_ERROR(dev, "Available levels:\n");
-	for (j = 0; j < arc_count; j++)
-		DRM_DEV_ERROR(dev, "  %u\n", arc[j]);
-
-	return -EINVAL;
-}
-
 static int a6xx_gmu_rpmh_arc_votes_init(struct device *dev, u32 *votes,
 		unsigned long *freqs, int freqs_count,
 		const char *pri_id, const char *sec_id)
 {
-	int i;
+	int i, j;
 	const u16 *pri, *sec;
 	size_t pri_count, sec_count;
 
-	pri = a6xx_gmu_rpmh_read_arc(pri_id, &pri_count);
+	pri = cmd_db_read_aux_data(pri_id, &pri_count);
 	if (IS_ERR(pri))
 		return PTR_ERR(pri);
+	/*
+	 * The data comes back as an array of unsigned shorts so adjust the
+	 * count accordingly
+	 */
+	pri_count >>= 1;
+	if (!pri_count)
+		return -EINVAL;
 
-	sec = a6xx_gmu_rpmh_read_arc(sec_id, &sec_count);
+	sec = cmd_db_read_aux_data(sec_id, &sec_count);
 	if (IS_ERR(sec))
 		return PTR_ERR(sec);
 
+	sec_count >>= 1;
+	if (!sec_count)
+		return -EINVAL;
+
 	/* Construct a vote for each frequency */
 	for (i = 0; i < freqs_count; i++) {
+		u8 pindex = 0, sindex = 0;
 		unsigned int level = a6xx_gmu_get_arc_level(dev, freqs[i]);
-		int pindex, sindex;
 
-		pindex = a6xx_gmu_rpmh_arc_index(dev, pri, pri_count, level, false);
-		if (pindex < 0)
-			return pindex;
+		/* Get the primary index that matches the arc level */
+		for (j = 0; j < pri_count; j++) {
+			if (pri[j] >= level) {
+				pindex = j;
+				break;
+			}
+		}
+
+		if (j == pri_count) {
+			DRM_DEV_ERROR(dev,
+				      "Level %u not found in the RPMh list\n",
+				      level);
+			DRM_DEV_ERROR(dev, "Available levels:\n");
+			for (j = 0; j < pri_count; j++)
+				DRM_DEV_ERROR(dev, "  %u\n", pri[j]);
+
+			return -EINVAL;
+		}
 
 		/*
-		 * Look for a matching level in the secondary list; if nothing
-		 * fits, clamp to the highest available vote. The secondary rail
-		 * depends on the primary rail, so match it against the selected
-		 * primary voltage (which is >= the requested level), not the
-		 * requested level itself.
+		 * Look for a level in in the secondary list that matches. If
+		 * nothing fits, use the maximum non zero vote
+		 *
+		 * The secondary rail depends on the primary rail, so match it
+		 * against the quantized primary voltage (which is >= the
+		 * requested level), not the requested level itself.
 		 */
-		sindex = a6xx_gmu_rpmh_arc_index(dev, sec, sec_count,
-						 pri[pindex], true);
+
+		for (j = 0; j < sec_count; j++) {
+			if (sec[j] >= pri[pindex]) {
+				sindex = j;
+				break;
+			} else if (sec[j]) {
+				sindex = j;
+			}
+		}
 
 		/* Construct the vote */
 		votes[i] = ((pri[pindex] & 0xffff) << 16) |
@@ -1826,33 +1809,22 @@ static int a6xx_gmu_rpmh_arc_votes_init(struct device *dev, u32 *votes,
 	return 0;
 }
 
-#define GMU_BX_MASK	GENMASK(25, 20)
-
 static int a6xx_gmu_rpmh_dep_votes_init(struct device *dev, u32 *votes,
 		unsigned long *freqs, int freqs_count)
 {
-	const u16 *mx, *gx = NULL, *gbx;
-	size_t count, gx_count = 0, gbx_count = 0;
+	const u16 *mx;
+	size_t count;
 
-	mx = a6xx_gmu_rpmh_read_arc("mx.lvl", &count);
+	mx = cmd_db_read_aux_data("mx.lvl", &count);
 	if (IS_ERR(mx))
 		return PTR_ERR(mx);
-
 	/*
-	 * Targets with a third memory rail (BX), in addition to GX and MX,
-	 * expect a per-corner BX vote packed into the dependency vote. Detect
-	 * such targets by the presence of the "gbx.lvl" RPMh resource. The BX
-	 * corner is matched against the Gx rail level, so the "gfx.lvl" corners
-	 * are needed as well.
+	 * The data comes back as an array of unsigned shorts so adjust the
+	 * count accordingly
 	 */
-	gbx = a6xx_gmu_rpmh_read_arc("gbx.lvl", &gbx_count);
-	if (IS_ERR(gbx)) {
-		gbx = NULL;
-	} else {
-		gx = a6xx_gmu_rpmh_read_arc("gfx.lvl", &gx_count);
-		if (IS_ERR(gx))
-			return PTR_ERR(gx);
-	}
+	count >>= 1;
+	if (!count)
+		return -EINVAL;
 
 	/* Fix the vote for zero frequency */
 	votes[0] = 0xffffffff;
@@ -1860,33 +1832,81 @@ static int a6xx_gmu_rpmh_dep_votes_init(struct device *dev, u32 *votes,
 	/* Construct a vote for rest of the corners */
 	for (int i = 1; i < freqs_count; i++) {
 		unsigned int level = a6xx_gmu_get_arc_level(dev, freqs[i]);
-		int index = a6xx_gmu_rpmh_arc_index(dev, mx, count, level, true);
-		int bx;
+		u8 j, index = 0;
 
-		if (index < 0)
-			return index;
+		/* Get the primary index that matches the arc level */
+		for (j = 0; j < count; j++) {
+			if (mx[j] >= level) {
+				index = j;
+				break;
+			}
+		}
+
+		if (j == count) {
+			DRM_DEV_ERROR(dev,
+				      "Mx Level %u not found in the RPMh list\n",
+				      level);
+			DRM_DEV_ERROR(dev, "Available levels:\n");
+			for (j = 0; j < count; j++)
+				DRM_DEV_ERROR(dev, "  %u\n", mx[j]);
+
+			return -EINVAL;
+		}
 
 		/* Construct the vote */
 		votes[i] = (0x3fff << 14) | (index << 8) | (0xff);
-
-		if (!gbx)
-			continue;
-
-		index = a6xx_gmu_rpmh_arc_index(dev, gx, gx_count, level, false);
-		if (index < 0)
-			return index;
-
-		/*
-		 * Find the BX corner that satisfies that Gx level, falling
-		 * back to the highest BX corner if none is high enough.
-		 */
-		bx = a6xx_gmu_rpmh_arc_index(dev, gbx, gbx_count, gx[index], true);
-		if (bx < 0)
-			return bx;
-
-		FIELD_MODIFY(GMU_BX_MASK, &votes[i], bx);
 	}
 
+	return 0;
+}
+
+/* On Gen7 the second GX perf-table word can carry a dependent CX HLVL. */
+static int a6xx_gmu_gx_cx_votes_init(struct device *dev, struct a6xx_gmu *gmu)
+{
+	const __le16 *levels = NULL;
+	size_t bytes;
+	int i, j, count = 0;
+
+	for (i = 1; i < gmu->nr_gpu_freqs; i++) {
+		struct dev_pm_opp *opp;
+		struct device_node *np;
+		u32 corner;
+		int ret;
+
+		opp = dev_pm_opp_find_freq_exact(dev, gmu->gpu_freqs[i], true);
+		if (IS_ERR(opp))
+			return PTR_ERR(opp);
+		np = dev_pm_opp_get_of_node(opp);
+		dev_pm_opp_put(opp);
+		if (!of_property_present(np, "qcom,opp-cx-level")) {
+			of_node_put(np);
+			continue;
+		}
+		ret = of_property_read_u32(np, "qcom,opp-cx-level", &corner);
+		of_node_put(np);
+		if (ret)
+			return ret;
+		if (!levels) {
+			levels = cmd_db_read_aux_data("cx.lvl", &bytes);
+			if (IS_ERR(levels))
+				return PTR_ERR(levels);
+			if (!levels || !bytes || !IS_ALIGNED(bytes, sizeof(*levels)))
+				return -EINVAL;
+		}
+		for (j = 0; j < bytes / sizeof(*levels); j++)
+			if (le16_to_cpu(levels[j]) >= corner)
+				break;
+		if (j == bytes / sizeof(*levels))
+			return dev_err_probe(dev, -EINVAL, "unsupported GPU CX corner %u\n", corner);
+		gmu->gx_cx_votes[i] = j;
+		count++;
+	}
+
+	if (count && count != gmu->nr_gpu_freqs - 1)
+		return dev_err_probe(dev, -EINVAL, "incomplete GPU CX dependency table\n");
+
+	/* Entry zero is the power-off vote and is zero-initialized. */
+	gmu->has_gx_cx_votes = count != 0;
 	return 0;
 }
 
@@ -1926,8 +1946,11 @@ static int a6xx_gmu_rpmh_votes_init(struct a6xx_gmu *gmu)
 	ret |= a6xx_gmu_rpmh_arc_votes_init(gmu->dev, gmu->cx_arc_votes,
 		gmu->gmu_freqs, gmu->nr_gmu_freqs, "cx.lvl", "mx.lvl");
 
+	if (!ret && adreno_is_a730(adreno_gpu))
+		ret = a6xx_gmu_gx_cx_votes_init(&gpu->pdev->dev, gmu);
+
 	/* Build the interconnect votes */
-	if (a6xx_gmu_scales_bw(gmu))
+	if (info->bcms && gmu->nr_gpu_bws > 1)
 		ret |= a6xx_gmu_rpmh_bw_votes_init(adreno_gpu, info, gmu);
 
 	return ret;
@@ -2200,9 +2223,6 @@ void a6xx_gmu_remove(struct a6xx_gpu *a6xx_gpu)
 		dev_pm_domain_detach(gmu->gxpd, false);
 	}
 
-	if (!IS_ERR_OR_NULL(gmu->gmu_mxpd))
-		dev_pm_domain_detach(gmu->gmu_mxpd, false);
-
 	if (!IS_ERR_OR_NULL(gmu->qmp))
 		qmp_put(gmu->qmp);
 
@@ -2347,8 +2367,7 @@ int a6xx_gmu_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
 	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
 	struct msm_gpu *gpu = &adreno_gpu->base;
 	struct a6xx_gmu *gmu = &a6xx_gpu->gmu;
-	struct device_link *gmu_mx_link = NULL;
-	struct device_link *cx_link;
+	struct device_link *link;
 	resource_size_t start;
 	struct resource *res;
 	int ret;
@@ -2495,25 +2514,10 @@ int a6xx_gmu_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
 		goto err_mmio;
 	}
 
-	cx_link = device_link_add(gmu->dev, gmu->cxpd, DL_FLAG_PM_RUNTIME);
-	if (!cx_link) {
+	link = device_link_add(gmu->dev, gmu->cxpd, DL_FLAG_PM_RUNTIME);
+	if (!link) {
 		ret = -ENODEV;
 		goto detach_cxpd;
-	}
-
-	/* Optionally attach the GMU MX power domain */
-	gmu->gmu_mxpd = dev_pm_domain_attach_by_name(gmu->dev, "gmu_mx");
-	if (IS_ERR(gmu->gmu_mxpd)) {
-		ret = PTR_ERR(gmu->gmu_mxpd);
-		goto detach_cxpd_link;
-	}
-
-	if (gmu->gmu_mxpd) {
-		gmu_mx_link = device_link_add(gmu->dev, gmu->gmu_mxpd, DL_FLAG_PM_RUNTIME);
-		if (!gmu_mx_link) {
-			ret = -ENODEV;
-			goto detach_gmu_mxpd;
-		}
 	}
 
 	/* Other errors are handled during GPU ACD probe */
@@ -2557,15 +2561,7 @@ detach_gxpd:
 	if (!IS_ERR_OR_NULL(gmu->qmp))
 		qmp_put(gmu->qmp);
 
-	if (!IS_ERR_OR_NULL(gmu_mx_link))
-		device_link_del(gmu_mx_link);
-
-detach_gmu_mxpd:
-	if (gmu->gmu_mxpd)
-		dev_pm_domain_detach(gmu->gmu_mxpd, false);
-
-detach_cxpd_link:
-	device_link_del(cx_link);
+	device_link_del(link);
 
 detach_cxpd:
 	dev_pm_domain_detach(gmu->cxpd, false);

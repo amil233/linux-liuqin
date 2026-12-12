@@ -454,7 +454,7 @@ static const struct regmap_config va_regmap_config = {
 	.reg_bits = 32,
 	.val_bits = 32,
 	.reg_stride = 4,
-	.cache_type = REGCACHE_MAPLE,
+	.cache_type = REGCACHE_FLAT,
 	.reg_defaults = va_defaults,
 	.num_reg_defaults = ARRAY_SIZE(va_defaults),
 	.max_register = VA_MAX_OFFSET,
@@ -1414,7 +1414,7 @@ static int va_macro_register_fsgen_output(struct va_macro *va)
 	struct device_node *np = dev->of_node;
 	const char *parent_clk_name;
 	const char *clk_name = "fsgen";
-	struct clk_init_data init = {};
+	struct clk_init_data init;
 	int ret;
 
 	if (va->has_npl_clk)
@@ -1551,7 +1551,7 @@ static int va_macro_probe(struct platform_device *pdev)
 	int ret;
 	int rpm_ret;
 
-	va = devm_kzalloc_obj(dev, *va);
+	va = devm_kzalloc(dev, sizeof(*va), GFP_KERNEL);
 	if (!va)
 		return -ENOMEM;
 
@@ -1621,12 +1621,8 @@ static int va_macro_probe(struct platform_device *pdev)
 			goto err;
 	}
 
-	ret = devm_pm_clk_create(dev);
+	ret = lpass_macro_pm_clk_create(dev);
 	if (ret)
-		goto err;
-
-	ret = of_pm_clk_add_clks(dev);
-	if (ret < 0)
 		goto err;
 
 	pm_runtime_set_autosuspend_delay(dev, 100);
