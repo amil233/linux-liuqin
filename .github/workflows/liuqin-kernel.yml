@@ -178,9 +178,17 @@ jobs:
           set -euo pipefail
           commit=$(git -C "$GITHUB_WORKSPACE/linux" rev-parse HEAD)
           artifact=project/ci/liuqin-kernel-$commit
-          mkdir -p "$artifact"
-          ln -sfn "$PWD/out/kernel" "$artifact/kernel"
-          ln -sfn "$PWD/out/kernel-modules" "$artifact/kernel-modules"
+          # The container mounts only the integration tree at /work.  Copy the
+          # small artifact metadata/payload into it; symlinks to the runner's
+          # out/ directory would dangle inside the container.
+          rm -rf "$artifact"
+          mkdir -p "$artifact/kernel" "$artifact/kernel-modules"
+          cp out/kernel/build-info.json "$artifact/kernel/"
+          cp out/kernel-modules/modules.tar \
+             out/kernel-modules/modules.manifest \
+             out/kernel-modules/kernel.release \
+             out/kernel-modules/kernel.commit \
+             "$artifact/kernel-modules/"
           sh project/tools/fedora-container.sh \
             "KERNEL_DIR=/work/${artifact#project/} sh tools/build-liuqin-kernel-rpm.sh build"
           sudo chown -R "$(id -u):$(id -g)" project/out
