@@ -202,8 +202,6 @@ jobs:
           sudo env \
             KERNEL_OUT="$PWD/out/kernel" \
             OUT_DIR="$PWD/project/out/boot" \
-            LIUQIN_ALLOW_RELEASE_MISMATCH=1 \
-            LIUQIN_INIT_TEST_STOP=1 \
             FIRMWARE_POOL="$PWD/project/device/firmware-pool" \
             WLAN_HSP2_TUPLE="$PWD/project/device/wlan-tuple" \
             STOCK_OVERLAY_DIR="$PWD/project/device/abl-analysis/dtbo" \
