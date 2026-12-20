@@ -1,6 +1,6 @@
 name: liuqin kernel
-# 编译本分支，验证待上游的设备补丁，并在设备树存在时组装 boot.img。
-# 设备补丁按 liuqin/queue/list 的顺序先应用，合入上游后从队列删除。
+# 编译本分支（主线 + 有序的 liuqin 设备补丁），输出 Fedora 用户态用的内核
+# artifact（Image、dtb、模块和 kernel-liuqin RPM）以及可直接刷入的 boot.7z。
 on:
   push:
     branches: [liuqin-7.4-test]
@@ -63,7 +63,7 @@ jobs:
           make -C "$tree" O="$out" ARCH=arm64 defconfig
           bash "$tree/scripts/kconfig/merge_config.sh" -m -O "$out" \
             "$out/.config" "$tree/liuqin/config/liuqin.config" \
-            "$tree/liuqin/config/liuqin-test.config"
+            "$tree/liuqin/config/liuqin-fedora.config"
           make -C "$tree" O="$out" ARCH=arm64 olddefconfig
 
           # Only assert symbols this tree defines: a driver that is not here yet
@@ -91,12 +91,16 @@ jobs:
                         CONFIG_FONT_TER16x32=y CONFIG_SM_GPUCC_8450=y; do
             assert_option "$option"
           done
-          for option in CONFIG_DRM_MSM=y CONFIG_DRM_MSM_DSI_7NM_PHY=y \
-                        CONFIG_DRM_PANEL_NOVATEK_NT36532=y \
-                        CONFIG_BACKLIGHT_KTZ8866=y CONFIG_SM_DISPCC_8450=y \
-                        CONFIG_DRM_SIMPLEDRM=y; do
+          for option in CONFIG_DRM_MSM=m CONFIG_DRM_MSM_DSI=y \
+                        CONFIG_DRM_MSM_DSI_7NM_PHY=y CONFIG_DRM_MSM_DPU=y \
+                        CONFIG_SM_DISPCC_8450=m \
+                        CONFIG_DRM_PANEL_NOVATEK_NT36532=m \
+                        CONFIG_BACKLIGHT_KTZ8866=m CONFIG_DRM_SIMPLEDRM=y \
+                        CONFIG_SECURITY_SELINUX=y \
+                        CONFIG_SECURITY_SELINUX_BOOTPARAM=y \
+                        CONFIG_QCOM_QSEECOM=y CONFIG_TEE_QSEECOM=m; do
             grep -qxF "$option" "$out/.config" || {
-              echo "the test display configuration lost: $option" >&2
+              echo "the Fedora production configuration lost: $option" >&2
               exit 1
             }
           done
@@ -107,7 +111,7 @@ jobs:
           set -euo pipefail
           tree=$GITHUB_WORKSPACE/linux
           out=$GITHUB_WORKSPACE/out/kernel
-          localversion="-liuqin-test-g$(git -C "$tree" rev-parse --short=12 HEAD)"
+          localversion="-liuqin-g$(git -C "$tree" rev-parse --short=12 HEAD)"
           targets=(Image modules)
           if [ -f "$tree/arch/arm64/boot/dts/qcom/sm8475-xiaomi-liuqin.dts" ]; then
             targets+=(qcom/sm8475-xiaomi-liuqin.dtb)
@@ -183,16 +187,38 @@ jobs:
           # small artifact metadata/payload into it; symlinks to the runner's
           # out/ directory would dangle inside the container.
           rm -rf "$artifact"
-          mkdir -p "$artifact/kernel" "$artifact/kernel-modules"
+          mkdir -p "$artifact/kernel" "$artifact/kernel-modules" "$artifact/kernel-rpm"
           cp out/kernel/build-info.json "$artifact/kernel/"
+          install -D -m 0644 out/kernel/arch/arm64/boot/Image \
+            "$artifact/kernel/arch/arm64/boot/Image"
+          install -D -m 0644 \
+            out/kernel/arch/arm64/boot/dts/qcom/sm8475-xiaomi-liuqin.dtb \
+            "$artifact/kernel/arch/arm64/boot/dts/qcom/sm8475-xiaomi-liuqin.dtb"
+          cp out/kernel/.config "$artifact/kernel/"
+          (cd "$artifact/kernel" && sha256sum \
+            arch/arm64/boot/Image \
+            arch/arm64/boot/dts/qcom/sm8475-xiaomi-liuqin.dtb \
+            .config build-info.json >SHA256SUMS)
           cp out/kernel-modules/modules.tar \
              out/kernel-modules/modules.manifest \
              out/kernel-modules/kernel.release \
              out/kernel-modules/kernel.commit \
+             out/kernel-modules/SHA256SUMS \
              "$artifact/kernel-modules/"
           sh project/tools/fedora-container.sh \
             "KERNEL_DIR=/work/${artifact#project/} sh tools/build-liuqin-kernel-rpm.sh build"
+          cp project/out/fedora-rpm/kernel-liuqin-*.aarch64.rpm \
+            "$artifact/kernel-rpm/"
           sudo chown -R "$(id -u):$(id -g)" project/out
+
+      - name: Upload the kernel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: liuqin-kernel-${{ github.sha }}
+          if-no-files-found: error
+          include-hidden-files: true
+          path: project/ci/liuqin-kernel-${{ github.sha }}/
+          retention-days: 14
 
       - name: Assemble boot.img
         run: |
