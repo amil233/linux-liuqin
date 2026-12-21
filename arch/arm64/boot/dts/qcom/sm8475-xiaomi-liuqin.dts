@@ -68,7 +68,7 @@
 		 * stdout-path is not used by either console -- it names the GENI debug
 		 * UART, which is not brought out on a retail unit.
 		 */
-		bootargs = "earlycon=simplefb keep_bootcon console=drm_log console=tty0 initcall_blacklist=simplefb_driver_init initcall_debug ignore_loglevel clk_ignore_unused pd_ignore_unused rootwait mtdoops.dump_oops=1 hung_task_panic=1 softlockup_panic=1 panic=0 qcom_q6v5_pas.slpi_auto_boot=0";
+		bootargs = "earlycon=simplefb keep_bootcon console=drm_log console=tty0 initcall_blacklist=simplefb_driver_init clk_ignore_unused pd_ignore_unused rootwait mtdoops.dump_oops=1 hung_task_panic=1 softlockup_panic=1 panic=0 qcom_q6v5_pas.slpi_auto_boot=0";
 
 		framebuffer: framebuffer@b8000000 {
 			compatible = "simple-framebuffer";
@@ -83,26 +83,11 @@
 	};
 
 	/*
-	 * The panel and its backlight run off five rails. One is a PMIC LDO
-	 * (iovdd, pm8350c_l2, wired at &mdss_dsi0/panel@0 below); the other four
-	 * are load switches the SoC gates directly, which the vendor tree models
-	 * as regulator-fixed with a TLMM gpio -- and so does this, node for node,
-	 * following the stock device tree supplied by the bootloader:
-	 *
-	 *   display_gpio_regulator_dvdd_buck  :33115  gpio 2   1.3 V
-	 *   display_gpio_regulator_dvdd_ldo   :33126  gpio 93  1.3 V
-	 *   display_gpio_regulator_vsp        :33137  gpio 66  5.5 V, ramp 233 us
-	 *   display_gpio_regulator_vsn        :33149  gpio 53  5.5 V, ramp 233 us
-	 *
-	 * vsp/vsn are not panel rails in the usual sense: gpio 66 and gpio 53 are
-	 * the KTZ8866's own ENP and ENN pins (:12676-12677), i.e. the enables for
-	 * its positive and negative LCD bias outputs. That is why they are
-	 * consumed by backlight@11 as vddpos/vddneg rather than by the panel.
-	 *
-	 * regulator-always-on throughout, as on yudi: nothing here can be
-	 * sequenced off safely while the bootloader's splash is still scanning
-	 * out, and the panel driver's unprepare path would otherwise drop rails
-	 * the earlycon framebuffer still depends on.
+	 * Panel and backlight rails are direct SoC GPIO load switches modeled
+	 * as fixed regulators. vsp/vsn are the KTZ8866 ENP/ENN enables, not
+	 * panel rails, so the backlight consumes them. Keep all rails
+	 * always-on while the bootloader splash / earlycon framebuffer is
+	 * alive.
 	 */
 	backlight_gpio_regulator_vsn: backlight-gpio-reg-vsn {
 		compatible = "regulator-fixed";
@@ -746,33 +731,16 @@
 };
 
 /*
- * The backlight is a Kinetic KTZ8866 at address 0x11 on QUPv3 wrapper 0's
- * second serial engine -- the vendor's i2c@984000 (abl-final-fdt.dts:12657),
- * which is what sm8450.dtsi:1364 calls i2c1. Address, enable line and the
- * ENP/ENN rails all come from the vendor's ktz8866@11 (:12674-12681).
- *
- * No clock-frequency: sm8450.dtsi does not set one, so i2c-qcom-geni falls
- * back to 100 kHz, which is what yudi runs this same chip on this same bus at.
- * The vendor node does not specify one either.
+ * Kinetic KTZ8866 backlight on the QUPv3 wrapper 0's second serial engine
+ * (i2c1). The board has a single controller; the upstream single-chip
+ * binding and driver apply.
  */
 &i2c1 {
 	status = "okay";
 
 	/*
-	 * "kinetic,ktz8866", not ktz8866a. The fork's driver keys a two-chip
-	 * interlock off the compatible: ktz8866a is driver_data 1 and
-	 * ktz8866_probe() returns -EPROBE_DEFER for as long as no ktz8866b has
-	 * registered (drivers/video/backlight/ktz8866.c:147). That pairing is a
-	 * 14" yudi thing -- it carries two of these, on i2c1 and i2c5. This
-	 * unit has exactly one (abl-final-fdt.dts:12674), so anything but the
-	 * plain compatible would defer forever, and the panel, which waits on
-	 * this device through drm_panel_of_backlight(), would defer with it.
-	 *
-	 * current-num-sinks = 5 follows sm8250-xiaomi-pipa.dts:519 and
-	 * sm8250-xiaomi-elish-common.dtsi:585 rather than yudi: the vendor tree
-	 * specifies no sink count at all, and pipa is the same 11" panel
-	 * generation. Enabling a sink with no string on it is what the driver
-	 * would do by default (all six, ktz8866.c:110-113).
+	 * Single KTZ8866 controller. current-num-sinks = 5 matches the
+	 * backlight channel wiring; i2c-qcom-geni uses its default bus rate.
 	 */
 	backlight: backlight@11 {
 		compatible = "kinetic,ktz8866";
@@ -1161,26 +1129,12 @@
 };
 
 /*
- * Display. The panel is an 1800x2880 Novatek NT36532 driven at 120 Hz over two
- * bonded DSI links with DSC 1.1, 450x20 slices. Every number below is taken
- * from the m81_42_02_0b panel node in the device tree this unit's bootloader
- * hands the vendor kernel, abl-final-fdt.dts:26160-26294 -- never from
- * sources/sm8450-fdt/liuqin.dts, whose pretty-printer renders any integer that
- * happens to equal a phandle as a <&label> and silently corrupts exactly the
- * numbers that matter here.
+ * Display: Tianma m81_36_02_0a panel, 1800x2880 at 120 Hz over bonded dual
+ * DSI with DSC 1.1 (450x20 slices). Timing lives in the panel driver; this
+ * node wires the two DSI hosts and their links.
  *
- * The timings live in the panel driver rather than in this file, and they are
- * verifiable: running the vendor's porches (2*(100,2,46) horizontal, 26/2/214
- * vertical) through dsi_host.c's own arithmetic -- compression-adjusted pclk,
- * bonded halving, byte clock -- reproduces the vendor's declared per-lane rate
- * of 1 007 032 320 Hz bit for bit. See docs/DISPLAY_RECON.zh-CN.md.
- *
- * Deliberately left alone: /chosen/bootargs, framebuffer@b8000000 and
- * splash_region. earlycon=simplefb is still the only channel that can show a
- * failure before device_initcall, and initcall_blacklist=simplefb_driver_init
- * keeps fbcon off that same memory. Once DRM comes up it registers its own
- * fb0, fbcon binds to it, and the earlycon simply goes blind -- which costs
- * nothing now that telnet and a full dmesg are available on this board.
+ * /chosen/bootargs and the simplefb framebuffer stay for the early console;
+ * once DRM takes over its own fb0, fbcon moves there and earlycon goes blind.
  */
 &mdss {
 	clock-names = "iface_clk", "gcc_bus", "gcc_nrt_bus", "branch_clk";
@@ -1226,31 +1180,9 @@
 	status = "okay";
 
 	/*
-	 * Reuse pipa's description rather than adding a liuqin one. Every field
-	 * of pipa_desc (drivers/gpu/drm/panel/panel-novatek-nt36532.c:442-461)
-	 * matches this unit's m81_42_02_0b: mode, porches, 120 Hz, 450x20
-	 * slices, 2 slices per link, 8 bpc, 8 bpp, block prediction, physical
-	 * size. Its init sequence agrees with the vendor's 194-command blob in
-	 * 183 places, including the one command that encodes this panel's
-	 * porches, 3b 03 d8 1a 0a 0a 00, where 0xd8 is VBP+2 and 0x1a is VFP.
-	 *
-	 * reset-gpios is GPIO_ACTIVE_HIGH and that is not a copy of yudi.
-	 * pipa_reset() (:48-57) drives the line 0,1,0,1 with 12 ms between each
-	 * step and *ends on 1*, whereas yudi_reset() (:59-67) ends on 0. Only
-	 * one polarity makes each of them leave the panel out of reset, and for
-	 * pipa_reset() that is active-high: it then produces low, high, low,
-	 * high, which is the vendor's own reset waveform
-	 * qcom,mdss-dsi-reset-sequence = <0 10 1 3 0 3 1 15> (:26205) in shape,
-	 * ending deasserted, differing only in the dwell times. With
-	 * GPIO_ACTIVE_LOW the same helper inverts to high, low, high, low and
-	 * leaves NT36532 nRESET asserted for the whole init sequence and PPS --
-	 * every DSI write would still report success and the panel would stay
-	 * black with nothing in dmesg to explain it.
-	 *
-	 * No te-gpios: this is video mode, so there is no tear-effect
-	 * handshake. The vendor wires TE to gpio86 with the mdp_vsync function
-	 * (:32985, sde_te_active) for its command-mode paths; mainline's msm
-	 * DSI has no consumer for it here.
+	 * Tianma m81_36_02_0a panel. reset-gpios is active-high to match the
+	 * panel's reset waveform; the helper ends deasserted. This is a
+	 * video-mode panel with no TE handshake.
 	 */
 	panel: panel@0 {
 		compatible = "xiaomi,liuqin-tianma-nt36532", "novatek,nt36532";
@@ -1360,9 +1292,7 @@
  * QCA6490 WLAN on PCIe RC0. The wifi child exists before enumeration so
  * pci-pwrctrl-pwrseq can claim the WCN6855 PMU's "wlan" target, raise gpio80
  * and the shared rails, and only then release the host bridge to scan the bus.
- * PCI pwrctrl is selected by ATH11K_PCI, so that dependency chain is built in;
- * E20 still ends when PCI core sees 17cb:1103 because WLAN runtime firmware is
- * deliberately absent and the driver must stop before firmware acceptance.
+ * PCI pwrctrl is selected by ATH11K_PCI, so that dependency chain is built in.
  */
 &pcie0 {
 	status = "okay";
@@ -1498,15 +1428,8 @@
 };
 
 /*
- * The touchscreen is a Novatek NT36532 on chip select 0 of QUPv3 wrapper 0's
- * fifth serial engine. Frequency, chip select and interrupt line are taken from
- * the device tree the vendor bootloader hands the vendor kernel on this exact
- * unit, captured during the E4 boot:
- * abl-final-fdt.dts:12799-12835, node spi@990000/touchscreen@0.
- *
- * No supply here on purpose: the vendor node has none either. The controller is
- * fed from the panel's rails, which is also why it can be brought up before the
- * display is.
+ * Novatek NT36532 TDDI touchscreen on spi4. It has no separate supply; it is
+ * fed from the panel rails and shares its die with the panel.
  */
 &spi4 {
 	status = "okay";
@@ -1518,52 +1441,29 @@
 		spi-max-frequency = <9600000>;
 
 		/*
-		 * The trigger type is fixed in the driver (INT_TRIGGER_TYPE),
-		 * which requests the interrupt from gpio_to_irq() rather than
-		 * from this specifier, so this cell is documentation.
+		 * The driver fixes its trigger type internally and requests the
+		 * IRQ from its GPIO number; this property is informational.
 		 */
 		novatek,irq-gpio = <&tlmm 21 IRQ_TYPE_EDGE_RISING>;
 
-		/*
-		 * Software reset register of the NT36532. The vendor tree does
-		 * not carry this property -- its driver has the address
-		 * compiled in -- but nvt_parse_dt() treats it as mandatory and
-		 * fails probe without it. The value is the one the mainline
-		 * driver's own NT36532 register table holds, and matches yudi,
-		 * which has the same touch controller.
-		 */
+		/* NT36532 software reset register; required by the driver. */
 		novatek,swrst-n8-addr = <0x1fb43e>;
 
 		novatek,pen-support;
 
-		/*
-		 * The fitted module on this board is the Tianma m81_36_02_0a
-		 * (the vendor display log names qcom,mdss_dsi_m81_36_02_0a_*).
-		 * The two modules need different touch firmware, and the
-		 * driver prefers the module name the bootloader puts on the
-		 * command line, so this default only covers the boot paths
-		 * that do not carry it; it must still match the fitted panel.
-		 */
+		/* Touch firmware for the fitted Tianma m81_36_02_0a module. */
 		firmware-name = "novatek/liuqin/novatek_nt36532_m81_fw_tm.bin";
 
 		/*
-		 * The NT36532 is a TDDI die shared with the display. The DRM
-		 * panel prepare sequence resets it and discards the RAM-loaded
-		 * touch firmware, so the touch driver must follow the panel and
-		 * download the firmware again after every prepare (E22 finding:
-		 * touch worked in E12/E13 only because no display driver
-		 * existed yet to reset the die).
+		 * The display panel prepare resets the shared TDDI die and
+		 * discards the touch firmware; the touch driver reloads it
+		 * after every prepare.
 		 */
 		panel = <&panel>;
 	};
 };
 
-/*
- * Fingerprint sensor FPC1264 on chip select 0 of QUPv3 wrapper 1's
- * third serial engine (spi10 / spi@a88000).
- * Interrupt line is GPIO 40, reset line is GPIO 41, and power is fed from
- * pm8350c_l9 (LDO9, strictly locked to 3.0 V, 2960000-3008000 uV).
- */
+/* Fingerprint sensor node; disabled until fingerprint support is needed. */
 &spi10 {
 	status = "okay";
 	pinctrl-0 = <&qup_spi10_data_clk>, <&qup_spi10_cs>;
@@ -1579,6 +1479,7 @@
 		vdd-supply = <&pm8350c_l9>;
 		pinctrl-0 = <&fingerprint_irq>, <&fingerprint_rst>;
 		pinctrl-names = "default";
+		status = "disabled";
 	};
 };
 
@@ -1986,25 +1887,25 @@
 	remote-endpoint = <&pmic_glink_ss_in>;
 };
 
-/* Camera control path: enable SM8475 CAMCC and the rear camera's CCI0. */
+/* Camera support is not ported; keep the camera nodes disabled. */
 &camcc {
 	compatible = "qcom,sm8475-camcc";
 	power-domains = <&rpmhpd RPMHPD_MMCX>,
 			<&rpmhpd RPMHPD_MXC>;
 	required-opps = <&rpmhpd_opp_low_svs>,
 			<&rpmhpd_opp_low_svs>;
-	status = "okay";
+	status = "disabled";
 };
 
 &cci0 {
 	assigned-clocks = <&camcc CAM_CC_CAMNOC_AXI_CLK>,
 			  <&camcc CAM_CC_CCI_0_CLK>;
 	assigned-clock-rates = <300000000>, <37500000>;
-	status = "okay";
+	status = "disabled";
 };
 
 &cci0_i2c1 {
-	status = "okay";
+	status = "disabled";
 
 	camera@10 {
 		compatible = "samsung,s5kjn1";
@@ -2026,7 +1927,7 @@
 
 		pinctrl-names = "default";
 		pinctrl-0 = <&cam_sensor_mclk2_active &cam_sensor_active_rst0>;
-		status = "okay";
+		status = "disabled";
 
 		port {
 			s5kjn1_ep: endpoint {
@@ -2039,10 +1940,7 @@
 	};
 };
 
-/*
- * SM8475/Cape CAMSS path for the rear S5KJN1.
- * Runtime resources are derived from Qualcomm Cape/waipio camera DT.
- */
+/* SM8475 CAMSS node; disabled until camera support is ported. */
 &soc {
 	camss: isp@ac62000 {
 		compatible = "qcom,sm8475-camss";
@@ -2116,7 +2014,7 @@
 				<&camcc TITAN_TOP_GDSC>;
 		power-domain-names = "ife0", "top";
 
-		status = "okay";
+		status = "disabled";
 
 		ports {
 			#address-cells = <1>;

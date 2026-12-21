@@ -1612,8 +1612,6 @@ static int ucsi_reset_ppm(struct ucsi *ucsi)
 	u64 command;
 	unsigned long tmo;
 	u32 cci;
-	u32 cci_entry = 0;
-	int resends = 0;
 	int ret;
 
 	mutex_lock(&ucsi->ppm_lock);
@@ -1621,7 +1619,6 @@ static int ucsi_reset_ppm(struct ucsi *ucsi)
 	ret = ucsi->ops->poll_cci(ucsi, &cci);
 	if (ret < 0)
 		goto out;
-	cci_entry = cci;
 
 	/*
 	 * A command whose acknowledgement was never consumed leaves this PPM
@@ -1636,12 +1633,9 @@ static int ucsi_reset_ppm(struct ucsi *ucsi)
 		command = UCSI_ACK_CC_CI | UCSI_ACK_COMMAND_COMPLETE;
 		ret = ucsi->ops->sync_control(ucsi, command, NULL, NULL, 0,
 					      NULL, 0);
-		dev_dbg(ucsi->dev, "ppm_reset: stale ack cci=0x%x, ack ret=%d\n",
-			 cci, ret);
 		ret = ucsi->ops->poll_cci(ucsi, &cci);
 		if (ret < 0)
 			goto out;
-		dev_dbg(ucsi->dev, "ppm_reset: after stale ack cci=0x%x\n", cci);
 	}
 
 	/*
@@ -1669,8 +1663,6 @@ static int ucsi_reset_ppm(struct ucsi *ucsi)
 		} while (1);
 
 		WARN_ON(cci & UCSI_CCI_RESET_COMPLETE);
-		dev_dbg(ucsi->dev, "ppm_reset prelude: entry cci=0x%x after-sne cci=0x%x\n",
-			 cci_entry, cci);
 	}
 
 	command = UCSI_PPM_RESET;
@@ -1682,8 +1674,6 @@ static int ucsi_reset_ppm(struct ucsi *ucsi)
 
 	do {
 		if (time_is_before_jiffies(tmo)) {
-			dev_err(ucsi->dev, "ppm_reset timeout: entry cci=0x%x final cci=0x%x resends=%d\n",
-				cci_entry, cci, resends);
 			ret = -ETIMEDOUT;
 			goto out;
 		}
@@ -1705,8 +1695,6 @@ static int ucsi_reset_ppm(struct ucsi *ucsi)
 
 	} while (!(cci & UCSI_CCI_RESET_COMPLETE));
 
-	dev_dbg(ucsi->dev, "ppm_reset done: entry cci=0x%x final cci=0x%x resends=%d\n",
-		 cci_entry, cci, resends);
 out:
 	mutex_unlock(&ucsi->ppm_lock);
 	return ret;

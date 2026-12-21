@@ -505,7 +505,3 @@ module_auxiliary_driver(pmic_glink_ucsi_driver);
 
 MODULE_DESCRIPTION("Qualcomm PMIC GLINK UCSI driver");
 MODULE_LICENSE("GPL");
-
-#if IS_ENABLED(CONFIG_UCSI_PMIC_GLINK_KUNIT_TEST)
-#include "ucsi_glink_test.c"
-#endif
