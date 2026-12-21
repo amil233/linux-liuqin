@@ -117,6 +117,7 @@ jobs:
                         CONFIG_QCOM_Q6V5_PAS=m CONFIG_QCOM_FASTRPC=m \
                         CONFIG_ZRAM=m CONFIG_ATH11K_PCI=m \
                         CONFIG_SND_SOC_SC8280XP=m \
+                        CONFIG_VIDEO_QCOM_IRIS=m \
                         CONFIG_EXT4_FS=y CONFIG_BLK_DEV_INITRD=y \
                         CONFIG_RD_GZIP=y CONFIG_DEVTMPFS=y \
                         CONFIG_CONFIGFS_FS=y CONFIG_USB_CONFIGFS_NCM=y \

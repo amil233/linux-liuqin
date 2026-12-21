@@ -24,6 +24,7 @@ properties:
           - const: qcom,sm8550-iris
       - enum:
           - qcom,qcs8300-iris
+          - qcom,sm8450-iris
           - qcom,sm8550-iris
           - qcom,sm8650-iris
           - qcom,x1p42100-iris
@@ -72,11 +73,27 @@ properties:
     maxItems: 3
 
   reset-names:
-    minItems: 1
-    items:
-      - const: bus
-      - const: xo
-      - const: core
+    oneOf:
+      - minItems: 1
+        maxItems: 1
+        items:
+          - const: bus
+      - minItems: 2
+        maxItems: 2
+        items:
+          - const: bus
+          - const: xo
+      - minItems: 2
+        maxItems: 2
+        items:
+          - const: bus
+          - const: core
+      - minItems: 3
+        maxItems: 3
+        items:
+          - const: bus
+          - const: xo
+          - const: core
 
   iommus:
     maxItems: 2
@@ -105,15 +122,36 @@ allOf:
   - if:
       properties:
         compatible:
-          enum:
-            - qcom,sm8650-iris
+          contains:
+            const: qcom,sm8650-iris
     then:
       properties:
         resets:
           minItems: 3
         reset-names:
           minItems: 3
-    else:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: qcom,sm8450-iris
+    then:
+      properties:
+        resets:
+          minItems: 2
+          maxItems: 2
+        reset-names:
+          minItems: 2
+          maxItems: 2
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              enum:
+                - qcom,sm8450-iris
+                - qcom,sm8650-iris
+    then:
       properties:
         resets:
           maxItems: 1

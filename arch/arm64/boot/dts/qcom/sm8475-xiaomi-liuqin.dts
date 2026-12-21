@@ -2156,3 +2156,7 @@
 &crypto {
 	status = "disabled";
 };
+
+&iris {
+	status = "okay";
+};

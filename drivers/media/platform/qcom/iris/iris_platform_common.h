@@ -67,6 +67,7 @@ extern const struct iris_platform_data qcm2290_data;
 extern const struct iris_platform_data qcs8300_data;
 extern const struct iris_platform_data sc7280_data;
 extern const struct iris_platform_data sm8250_data;
+extern const struct iris_platform_data sm8450_data;
 extern const struct iris_platform_data sm8550_data;
 extern const struct iris_platform_data sm8650_data;
 extern const struct iris_platform_data sm8750_data;
@@ -348,6 +349,10 @@ struct iris_platform_data {
 	u32 num_vpp_pipe;
 	bool no_aon;
 	bool no_rpmh;
+	/* Iris2 (SM8450) firmware predates the RESUME reason payload. */
+	bool resume_without_payload;
+	/* Iris2 firmware predates PSC_LAST and marks DRC last with LAST. */
+	bool drc_uses_last_flag;
 	u32 wd_intr_mask;
 	u32 icc_ib_multiplier;
 	u32 max_session_count;

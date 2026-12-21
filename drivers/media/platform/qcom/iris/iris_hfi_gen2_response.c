@@ -215,7 +215,12 @@ static int iris_hfi_gen2_handle_session_info(struct iris_inst *inst,
 		break;
 	case HFI_INFO_HFI_FLAG_DRAIN_LAST:
 		info = "drain last flag";
-		ret = iris_inst_sub_state_change_drain_last(inst);
+		if (core->iris_platform_data->drc_uses_last_flag &&
+		    (inst->sub_state & IRIS_INST_SUB_DRC) &&
+		    !(inst->sub_state & IRIS_INST_SUB_DRAIN))
+			ret = iris_inst_sub_state_change_drc_last(inst);
+		else
+			ret = iris_inst_sub_state_change_drain_last(inst);
 		break;
 	case HFI_INFO_HFI_FLAG_PSC_LAST:
 		info = "drc last flag";
@@ -355,7 +360,16 @@ static int iris_hfi_gen2_handle_output_buffer(struct iris_inst *inst,
 	int ret;
 
 	if (hfi_buffer->flags & HFI_BUF_FW_FLAG_LAST) {
-		ret = iris_inst_sub_state_change_drain_last(inst);
+		/*
+		 * Iris2 (SM8450) firmware predates HFI_BUF_FW_FLAG_PSC_LAST and
+		 * marks the final DRC output buffer with HFI_BUF_FW_FLAG_LAST.
+		 */
+		if (inst->core->iris_platform_data->drc_uses_last_flag &&
+		    (inst->sub_state & IRIS_INST_SUB_DRC) &&
+		    !(inst->sub_state & IRIS_INST_SUB_DRAIN))
+			ret = iris_inst_sub_state_change_drc_last(inst);
+		else
+			ret = iris_inst_sub_state_change_drain_last(inst);
 		if (ret)
 			return ret;
 	}
