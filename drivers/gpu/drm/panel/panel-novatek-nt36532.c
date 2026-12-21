@@ -7,8 +7,8 @@
  * Copyright (c) 2024 Luka Panio <lukapanio@gmail.com>
  *
  * The Xiaomi Pad 6 Pro (liuqin) descriptions come from the device tree in
- * linux-sm8450-liuqin; the panel modules (Tianma m81_36_02_0a and CSOT pipa)
- * share one compatible and are selected at probe time.
+ * linux-sm8450-liuqin; the Tianma m81_36_02_0a and CSOT m81_42_02_0b panels
+ * are matched by their own compatibles.
  */
 
 #include <linux/delay.h>
@@ -53,9 +53,6 @@ struct panel_info {
 	const struct regulator_bulk_data *supplies;
 	unsigned int num_supplies;
 
-	/* Number of DSC slices carried in one DSI packet, 0 for the default. */
-	unsigned int dsc_slice_per_pkt;
-
 	bool is_dual_dsi;
 };
 
@@ -86,7 +83,6 @@ static int nt36532_prepare(struct drm_panel *panel)
 {
 	struct nt36532 *ctx = to_nt36532(panel);
 	const struct panel_info *info = ctx->panel_info;
-	struct drm_dsc_picture_parameter_set pps;
 	struct mipi_dsi_device *dsi = to_primary_dsi(ctx);
 	struct device *dev = &dsi->dev;
 	int ret;
@@ -96,9 +92,6 @@ static int nt36532_prepare(struct drm_panel *panel)
 		return ret;
 
 	msleep(120);
-
-	for (int i = 0; i < 2 && ctx->dsi[i]; i++)
-		ctx->dsi[i]->mode_flags |= MIPI_DSI_MODE_LPM;
 
 	if (info->reset_sequence)
 		info->reset_sequence(ctx);
@@ -112,24 +105,6 @@ static int nt36532_prepare(struct drm_panel *panel)
 		dev_err(dev, "failed to initialize panel: %d\n", ret);
 		goto fail;
 	}
-
-	drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
-
-	ret = mipi_dsi_picture_parameter_set(dsi, &pps);
-	if (ret < 0) {
-		dev_err(dev, "failed to transmit PPS: %d\n", ret);
-		goto fail;
-	}
-
-	if (info->dsc_slice_per_pkt) {
-		ret = mipi_dsi_compression_mode(dsi, true);
-		if (ret < 0) {
-			dev_err(dev, "failed to enable compression mode: %d\n", ret);
-			goto fail;
-		}
-	}
-
-	msleep(120);
 
 	return 0;
 
@@ -174,9 +149,6 @@ static int nt36532_unprepare(struct drm_panel *panel)
 	ret = nt36532_off(ctx);
 	if (ret < 0)
 		dev_err(dev, "Failed to un-initialize panel: %d\n", ret);
-
-	for (int i = 0; i < 2 && ctx->dsi[i]; i++)
-		ctx->dsi[i]->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 	regulator_bulk_disable(info->num_supplies, ctx->supplies);
@@ -376,6 +348,7 @@ static void pipa_tm_reset(struct nt36532 *ctx)
 
 static int pipa_init_sequence(struct nt36532 *ctx)
 {
+	struct drm_dsc_picture_parameter_set pps;
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = to_primary_dsi(ctx) };
 
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x27);
@@ -579,6 +552,8 @@ static int pipa_init_sequence(struct nt36532 *ctx)
 			       0x89, 0x28, 0x00, 0x14, 0xd2, 0x00, 0x01, 0xf4,
 			       0x01, 0xab, 0x00, 0x06, 0x05, 0x7a, 0x06, 0x1a);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x92, 0x10, 0xf0);
+	drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
+	mipi_dsi_picture_parameter_set_multi(&dsi_ctx, &pps);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x3b, 0x03, 0xd8, 0x1a, 0x0a, 0x0a, 0x00);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x51, 0x0f, 0xff);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x53, 0x24);
@@ -593,6 +568,7 @@ static int pipa_init_sequence(struct nt36532 *ctx)
 
 static int m81_36_02_0a_init_sequence(struct nt36532 *ctx)
 {
+	struct drm_dsc_picture_parameter_set pps;
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = to_primary_dsi(ctx) };
 
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x27);
@@ -805,6 +781,8 @@ static int m81_36_02_0a_init_sequence(struct nt36532 *ctx)
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x91, 0x89, 0x28, 0x00, 0x14, 0xd2, 0x00, 0x01, 0xf4,
 			       0x01, 0xab, 0x00, 0x06, 0x05, 0x7a, 0x06, 0x1a);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x92, 0x10, 0xf0);
+	drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
+	mipi_dsi_picture_parameter_set_multi(&dsi_ctx, &pps);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x9d, 0x01);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x3b, 0x03, 0xd8, 0x1a, 0x0a, 0x0a, 0x00);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x51, 0x0f, 0xff);
@@ -890,41 +868,36 @@ static const struct panel_info csot_panel_info = {
 	.init_sequence = csot_init_sequence,
 	.supplies = csot_supplies,
 	.num_supplies = ARRAY_SIZE(csot_supplies),
-	.dsc_slice_per_pkt = 2,
 	.is_dual_dsi = true,
 };
 
 static const struct panel_info pipa_tianma_info = {
 	.lanes = 4,
 	.format = MIPI_DSI_FMT_RGB888,
-	.mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_CLOCK_NON_CONTINUOUS,
+	.mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_CLOCK_NON_CONTINUOUS |
+		      MIPI_DSI_MODE_LPM | MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT,
 	.display_mode = pipa_mode_120,
 	.dsc_cfg = &pipa_dsc_cfg,
 	.init_sequence = m81_36_02_0a_init_sequence,
 	.reset_sequence = pipa_tm_reset,
 	.supplies = pipa_supplies,
 	.num_supplies = ARRAY_SIZE(pipa_supplies),
-	.dsc_slice_per_pkt = 2,
 	.is_dual_dsi = true,
 };
 
 static const struct panel_info pipa_csot_info = {
 	.lanes = 4,
 	.format = MIPI_DSI_FMT_RGB888,
-	.mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_CLOCK_NON_CONTINUOUS,
+	.mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_CLOCK_NON_CONTINUOUS |
+		      MIPI_DSI_MODE_LPM | MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT,
 	.display_mode = pipa_mode_120,
 	.dsc_cfg = &pipa_dsc_cfg,
 	.init_sequence = pipa_init_sequence,
 	.reset_sequence = pipa_reset,
 	.supplies = pipa_supplies,
 	.num_supplies = ARRAY_SIZE(pipa_supplies),
-	.dsc_slice_per_pkt = 2,
 	.is_dual_dsi = true,
 };
-
-static char *panel_module;
-module_param(panel_module, charp, 0444);
-MODULE_PARM_DESC(panel_module, "liuqin panel module: tianma (default) or csot");
 
 static int nt36532_probe(struct mipi_dsi_device *dsi)
 {
@@ -946,10 +919,6 @@ static int nt36532_probe(struct mipi_dsi_device *dsi)
 	ctx->panel_info = of_device_get_match_data(dev);
 	if (!ctx->panel_info)
 		return -ENODEV;
-
-	if (ctx->panel_info == &pipa_tianma_info && panel_module &&
-	    !strcmp(panel_module, "csot"))
-		ctx->panel_info = &pipa_csot_info;
 
 	ret = devm_regulator_bulk_get_const(&dsi->dev,
 					    ctx->panel_info->num_supplies,
@@ -1009,7 +978,6 @@ static int nt36532_probe(struct mipi_dsi_device *dsi)
 		ctx->dsi[i]->format = panel_info->format;
 		ctx->dsi[i]->mode_flags = panel_info->mode_flags;
 		ctx->dsi[i]->dsc = &ctx->dsc;
-		ctx->dsi[i]->dsc_slice_per_pkt = panel_info->dsc_slice_per_pkt;
 		ret = devm_mipi_dsi_attach(dev, ctx->dsi[i]);
 		if (ret < 0) {
 			return dev_err_probe(dev, ret,
@@ -1022,7 +990,8 @@ static int nt36532_probe(struct mipi_dsi_device *dsi)
 
 static const struct of_device_id nt36532_of_match[] = {
 	{ .compatible = "csot,ppc100hb1-1", .data = &csot_panel_info },
-	{ .compatible = "xiaomi,pipa-nt36532", .data = &pipa_tianma_info },
+	{ .compatible = "xiaomi,liuqin-tianma-nt36532", .data = &pipa_tianma_info },
+	{ .compatible = "xiaomi,liuqin-csot-nt36532", .data = &pipa_csot_info },
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, nt36532_of_match);
