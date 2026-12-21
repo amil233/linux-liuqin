@@ -3,6 +3,7 @@
 
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <sound/soc.h>
 #include <sound/soc-dapm.h>
@@ -24,6 +25,10 @@
 	((rate) * (I2S_MCLKFS))
 #define I2S_BIT_RATE(rate, channels, format) \
 	((rate) * (channels) * (format))
+
+#define ADAU1977_SYSCLK 0
+#define ADAU1977_SYSCLK_SRC_MCLK 0
+#define ADAU1977_SYSCLK_SRC_LRCLK 1
 
 static struct snd_soc_dapm_widget sc8280xp_dapm_widgets[] = {
 	SND_SOC_DAPM_HP("Headphone Jack", NULL),
@@ -95,6 +100,7 @@ struct qcom_snd_soc_common {
 	bool wcd_jack;
 	const struct sc8280xp_dai_data *dai_data;
 	size_t num_dai_data;
+	int (*snd_init)(struct snd_soc_pcm_runtime *rtd);
 	int (*snd_prepare)(struct snd_pcm_substream *substream);
 };
 
@@ -164,19 +170,14 @@ static int sc8280xp_tdm_hw_params(struct snd_pcm_substream *substream,
 	dai_data = sc8280xp_get_dai_data(data->priv, cpu_dai->id);
 	if (dai_data) {
 		codec_sysclk_set = dai_data->codec_sysclk_set;
-		mi2s_bclk_enable = dai_data->mi2s_bclk_enable;
 		if (dai_data->codec_dai_fmt)
 			codec_fmt = dai_data->codec_dai_fmt;
+		mi2s_bclk_enable = dai_data->mi2s_bclk_enable;
 	}
 
 	ret = qcom_snd_get_dai_tdm_slots(rtd, &cpu_cfg, &codec_cfg);
 	if (ret)
 		return ret == -ENOENT ? 0 : ret;
-
-	dev_info(rtd->dev,
-		 "tdm: hw_params: slots %u width %u cpu_tx %#x cpu_rx %#x codec_tx %#x codec_rx %#x\n",
-		 cpu_cfg.slots, cpu_cfg.slot_width, cpu_cfg.tx_mask,
-		 cpu_cfg.rx_mask, codec_cfg.tx_mask, codec_cfg.rx_mask);
 
 	if (!cpu_cfg.slots)
 		return 0;
@@ -215,8 +216,6 @@ static int sc8280xp_tdm_hw_params(struct snd_pcm_substream *substream,
 	}
 
 	bclk_freq = snd_soc_tdm_params_to_bclk(params, cpu_cfg.slot_width, cpu_cfg.slots, 1);
-	dev_info(rtd->dev, "tdm: hw_params: bclk %d mi2s_bclk %d codec_sysclk %d\n",
-		 bclk_freq, mi2s_bclk_enable, codec_sysclk_set);
 	if (bclk_freq <= 0)
 		return -EINVAL;
 
@@ -235,7 +234,7 @@ static int sc8280xp_tdm_hw_params(struct snd_pcm_substream *substream,
 			ret = snd_soc_dai_set_sysclk(codec_dai, 0, bclk_freq,
 						     SND_SOC_CLOCK_IN);
 			if (ret && ret != -ENOTSUPP) {
-				dev_err(rtd->dev, "%s: failed to set codec dai sysclk on %s: %d\n",
+				dev_err(rtd->dev, "%s: failed to set codec sysclk on %s: %d\n",
 					__func__, codec_dai->name, ret);
 				return ret;
 			}
@@ -246,7 +245,8 @@ static int sc8280xp_tdm_hw_params(struct snd_pcm_substream *substream,
 			ret = snd_soc_component_set_sysclk(codec_dai->component, 0, 0,
 							   bclk_freq, SND_SOC_CLOCK_IN);
 			if (ret && ret != -ENOTSUPP) {
-				dev_err(rtd->dev, "%s: failed to set codec component sysclk on %s: %d\n",
+				dev_err(rtd->dev,
+					"%s: failed to set codec component sysclk on %s: %d\n",
 					__func__, codec_dai->name, ret);
 				return ret;
 			}
@@ -264,8 +264,15 @@ static int sc8280xp_snd_init(struct snd_soc_pcm_runtime *rtd)
 	struct snd_soc_card *card = rtd->card;
 	struct snd_soc_jack *dp_jack  = NULL;
 	int dp_pcm_id = 0;
+	int ret;
 
 	dai_data = sc8280xp_get_dai_data(data->priv, cpu_dai->id);
+
+	if (data->priv->snd_init) {
+		ret = data->priv->snd_init(rtd);
+		if (ret)
+			return ret;
+	}
 
 	switch (cpu_dai->id) {
 	case WSA_CODEC_DMA_RX_0:
@@ -329,10 +336,8 @@ static int sc8280xp_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 	/*
 	 * TDM backends carry the negotiated stream format straight to the DSP
 	 * TDM port and to the codecs.  The defaults below describe the WCD and
-	 * DP0 codec-DMA backends: forcing them here rewrites the four-channel
-	 * 24-bit tuple the topology's TDM sink expects into 48 kHz S16_LE
-	 * stereo, and audioreach_tdm_set_media_format() then refuses the
-	 * stream in prepare(), long before anything reaches the DSP.
+	 * DP0 codec-DMA backends; forcing them here would rewrite the
+	 * four-channel 24-bit tuple the topology's TDM sink expects.
 	 */
 	switch (cpu_dai->id) {
 	case PRIMARY_TDM_RX_0 ... QUINARY_TDM_TX_7:
@@ -356,6 +361,35 @@ static int sc8280xp_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 		break;
 	}
 
+
+	return 0;
+}
+
+static int nord_snd_init(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
+	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+	int ret;
+
+	switch (cpu_dai->id) {
+	case AIF_TDM_TX_8:
+		/*
+		 * adau1979 PLL clocked from LRCLK, no external MCLK. Selecting
+		 * the source also installs the PLL rate constraint, which the
+		 * codec applies from its startup() callback, so it has to be
+		 * in place before the first stream is opened. The frequency is
+		 * unused for an LRCLK-sourced PLL.
+		 */
+		ret = snd_soc_component_set_sysclk(codec_dai->component,
+						   ADAU1977_SYSCLK,
+						   ADAU1977_SYSCLK_SRC_LRCLK,
+						   48000, SND_SOC_CLOCK_IN);
+		if (ret && ret != -ENOTSUPP)
+			return ret;
+		break;
+	default:
+		break;
+	}
 
 	return 0;
 }
@@ -393,6 +427,7 @@ static int sc8280xp_snd_hw_params(struct snd_pcm_substream *substream,
 	case QUINARY_MI2S_RX ... QUINARY_MI2S_TX:
 	case SENARY_MI2S_RX ... SENARY_MI2S_TX:
 	case LPI_MI2S_RX_0 ... LPI_MI2S_TX_4:
+	case AIF_MI2S_RX_0 ... AIF_MI2S_TX_12:
 		ret = snd_soc_dai_set_fmt(cpu_dai, SND_SOC_DAIFMT_BP_FP);
 		if (ret && ret != -ENOTSUPP)
 			return ret;
@@ -428,6 +463,7 @@ static int sc8280xp_snd_hw_params(struct snd_pcm_substream *substream,
 		}
 		break;
 	case PRIMARY_TDM_RX_0 ... QUINARY_TDM_TX_7:
+	case AIF_TDM_RX_0 ... AIF_TDM_TX_12:
 		return sc8280xp_tdm_hw_params(substream, params);
 	default:
 		break;
@@ -536,6 +572,9 @@ static void sc8280xp_add_be_ops(struct snd_soc_card *card)
 	}
 }
 
+static const struct qcom_snd_soc_common monza_priv_data;
+static const struct qcom_snd_soc_common qcs8275_priv_data;
+
 static int sc8280xp_platform_probe(struct platform_device *pdev)
 {
 	struct snd_soc_card *card;
@@ -543,18 +582,27 @@ static int sc8280xp_platform_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	int ret;
 
-	card = devm_kzalloc(dev, sizeof(*card), GFP_KERNEL);
+	card = devm_kzalloc_obj(dev, *card);
 	if (!card)
 		return -ENOMEM;
 
 	/* Allocate the private data */
-	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
+	data = devm_kzalloc_obj(dev, *data);
 	if (!data)
 		return -ENOMEM;
 
 	data->priv = of_device_get_match_data(dev);
 	if (!data->priv)
 		return -ENODEV;
+
+	/*
+	 * Legacy monaco-arduino-monza DTBs used the generic
+	 * "qcom,qcs8275-sndcard" compatible before "arduino,monza-sndcard"
+	 * was introduced.
+	 */
+	if (data->priv == &qcs8275_priv_data &&
+	    of_machine_is_compatible("arduino,monza"))
+		data->priv = &monza_priv_data;
 
 	card->owner = THIS_MODULE;
 	card->dev = dev;
@@ -607,6 +655,36 @@ static const struct qcom_snd_soc_common kaanapali_priv_data = {
 	.wcd_jack = true,
 };
 
+static const struct qcom_snd_soc_common maili_priv_data = {
+	.driver_name = "maili",
+	.dapm_widgets = sc8280xp_dapm_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(sc8280xp_dapm_widgets),
+	.codec_sysclk_set = true,
+	.mi2s_bclk_enable = true,
+	.wcd_jack = true,
+};
+
+static const struct qcom_snd_soc_common monza_priv_data = {
+	.driver_name = "qcs8300",
+	.dapm_widgets = max98090_dapm_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(max98090_dapm_widgets),
+	.controls = max98090_controls,
+	.num_controls = ARRAY_SIZE(max98090_controls),
+	.codec_sysclk_set = true,
+	.codec_dai_fmt = SND_SOC_DAIFMT_NB_NF |
+			 SND_SOC_DAIFMT_I2S |
+			 SND_SOC_DAIFMT_BC_FC,
+};
+
+static const struct qcom_snd_soc_common nord_priv_data = {
+	.driver_name = "nord",
+	.mi2s_bclk_enable = true,
+	.codec_dai_fmt = SND_SOC_DAIFMT_CBC_CFC |
+			 SND_SOC_DAIFMT_NB_NF |
+			 SND_SOC_DAIFMT_DSP_A,
+	.snd_init = nord_snd_init,
+};
+
 static const struct qcom_snd_soc_common qcs9100_priv_data = {
 	.driver_name = "sa8775p",
 	.dapm_widgets = sc8280xp_dapm_widgets,
@@ -634,14 +712,32 @@ static const struct qcom_snd_soc_common qcs6490_priv_data = {
 	.wcd_jack = true,
 };
 
+static const struct qcom_snd_soc_common rubikpi3_priv_data = {
+	.driver_name = "qcs6490",
+	.dapm_widgets = sc8280xp_dapm_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(sc8280xp_dapm_widgets),
+	.codec_dai_fmt = SND_SOC_DAIFMT_I2S |
+			 SND_SOC_DAIFMT_NB_NF |
+			 SND_SOC_DAIFMT_BC_FC,
+	SC8280XP_DAI_DATA({
+			.id = PRIMARY_MI2S_RX,
+			.mclk_rate = 19200000,
+			.codec_sysclk_set = true,
+			.mi2s_bclk_enable = true,
+			.jack_setup = SC8280XP_JACK_SETUP_CODEC,
+		}, {
+			.id = PRIMARY_MI2S_TX,
+			.mclk_rate = 19200000,
+			.codec_sysclk_set = true,
+			.mi2s_bclk_enable = true,
+		}
+	),
+};
+
 static const struct qcom_snd_soc_common qcs8275_priv_data = {
 	.driver_name = "qcs8300",
-	.dapm_widgets = max98090_dapm_widgets,
-	.num_dapm_widgets = ARRAY_SIZE(max98090_dapm_widgets),
-	.controls = max98090_controls,
-	.num_controls = ARRAY_SIZE(max98090_controls),
-	.codec_sysclk_set = true,
-	.codec_dai_fmt = SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_BC_FC,
+	.dapm_widgets = sc8280xp_dapm_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(sc8280xp_dapm_widgets),
 };
 
 static const struct qcom_snd_soc_common sc8280xp_priv_data = {
@@ -662,11 +758,24 @@ static const struct qcom_snd_soc_common sm8450_priv_data = {
 	.codec_dai_fmt = SND_SOC_DAIFMT_BC_FC |
 			 SND_SOC_DAIFMT_NB_NF |
 			 SND_SOC_DAIFMT_I2S,
+};
+
+static const struct qcom_snd_soc_common liuqin_priv_data = {
+	/* Keep the sm8450 driver name so the existing UCM profile still applies. */
+	.driver_name = "sm8450",
+	.dapm_widgets = sc8280xp_dapm_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(sc8280xp_dapm_widgets),
+	.wcd_jack = true,
+	/* I2S Connected to HDMI */
+	.mi2s_mclk_enable = true,
+	.mi2s_bclk_enable = true,
+	.codec_dai_fmt = SND_SOC_DAIFMT_BC_FC |
+			 SND_SOC_DAIFMT_NB_NF |
+			 SND_SOC_DAIFMT_I2S,
 	/*
-	 * The Xiaomi tablets put the CS35L41 speaker group on the tertiary
-	 * TDM backend: DSP_A framing, one slot per amplifier in frame order,
-	 * and the codec PLL fed from the TDM bit clock.  Boards without a
-	 * tertiary TDM backend are not affected by the entry.
+	 * The CS35L41 speaker group is on the tertiary TDM backend: DSP_A
+	 * framing, one slot per amplifier in frame order, and the codec PLL
+	 * fed from the TDM bit clock.
 	 */
 	SC8280XP_DAI_DATA({
 		.id = TERTIARY_TDM_RX_0,
@@ -700,24 +809,6 @@ static const struct qcom_snd_soc_common sm8550_priv_data = {
 	.codec_dai_fmt = SND_SOC_DAIFMT_BC_FC |
 			 SND_SOC_DAIFMT_NB_NF |
 			 SND_SOC_DAIFMT_I2S,
-	/*
-	 * The Xiaomi tablets put the CS35L41 speaker group on the tertiary
-	 * TDM backend: DSP_A framing, one slot per amplifier in frame order,
-	 * and the codec PLL fed from the TDM bit clock.  Boards without a
-	 * tertiary TDM backend are not affected by the entry.
-	 */
-	SC8280XP_DAI_DATA({
-		.id = TERTIARY_TDM_RX_0,
-		.mi2s_mclk_enable = true,
-		.mi2s_bclk_enable = true,
-		.codec_sysclk_set = true,
-		.codec_component_sysclk = true,
-		.codec_tdm_slot_each = true,
-		.codec_dai_fmt = SND_SOC_DAIFMT_CBC_CFC |
-				 SND_SOC_DAIFMT_NB_NF |
-				 SND_SOC_DAIFMT_DSP_A,
-		.jack_setup = SC8280XP_JACK_SETUP_WCD,
-	}),
 };
 
 static const struct qcom_snd_soc_common sm8650_priv_data = {
@@ -731,24 +822,6 @@ static const struct qcom_snd_soc_common sm8650_priv_data = {
 	.codec_dai_fmt = SND_SOC_DAIFMT_BC_FC |
 			 SND_SOC_DAIFMT_NB_NF |
 			 SND_SOC_DAIFMT_I2S,
-	/*
-	 * The Xiaomi tablets put the CS35L41 speaker group on the tertiary
-	 * TDM backend: DSP_A framing, one slot per amplifier in frame order,
-	 * and the codec PLL fed from the TDM bit clock.  Boards without a
-	 * tertiary TDM backend are not affected by the entry.
-	 */
-	SC8280XP_DAI_DATA({
-		.id = TERTIARY_TDM_RX_0,
-		.mi2s_mclk_enable = true,
-		.mi2s_bclk_enable = true,
-		.codec_sysclk_set = true,
-		.codec_component_sysclk = true,
-		.codec_tdm_slot_each = true,
-		.codec_dai_fmt = SND_SOC_DAIFMT_CBC_CFC |
-				 SND_SOC_DAIFMT_NB_NF |
-				 SND_SOC_DAIFMT_DSP_A,
-		.jack_setup = SC8280XP_JACK_SETUP_WCD,
-	}),
 };
 
 static const struct qcom_snd_soc_common sm8750_priv_data = {
@@ -759,14 +832,17 @@ static const struct qcom_snd_soc_common sm8750_priv_data = {
 };
 
 static const struct of_device_id snd_sc8280xp_dt_match[] = {
+	{ .compatible = "arduino,monza-sndcard", .data = &monza_priv_data },
 	{ .compatible = "ayaneo,pocket-s2-sndcard", .data = &ayaneo_ps2_priv_data },
 	{ .compatible = "qcom,eliza-sndcard", .data = &eliza_priv_data },
 	{ .compatible = "qcom,hawi-sndcard", .data = &hawi_priv_data },
 	{ .compatible = "qcom,kaanapali-sndcard", .data = &kaanapali_priv_data },
-	{ .compatible = "qcom,maili-sndcard", .data = &hawi_priv_data },
+	{ .compatible = "qcom,maili-sndcard", .data = &maili_priv_data },
+	{ .compatible = "qcom,nord-sndcard", .data = &nord_priv_data },
 	{ .compatible = "qcom,qcm6490-idp-sndcard", .data = &qcm6490_priv_data },
 	{ .compatible = "qcom,qcs615-sndcard", .data = &qcs615_priv_data },
 	{ .compatible = "qcom,qcs6490-rb3gen2-sndcard", .data = &qcs6490_priv_data },
+	{ .compatible = "thundercomm,qcs6490-rubikpi3-sndcard", .data = &rubikpi3_priv_data },
 	{ .compatible = "qcom,qcs8275-sndcard", .data = &qcs8275_priv_data },
 	{ .compatible = "qcom,qcs9075-sndcard", .data = &qcs9100_priv_data },
 	{ .compatible = "qcom,qcs9100-sndcard", .data = &qcs9100_priv_data },
@@ -776,6 +852,7 @@ static const struct of_device_id snd_sc8280xp_dt_match[] = {
 	{ .compatible = "qcom,sm8550-sndcard", .data = &sm8550_priv_data },
 	{ .compatible = "qcom,sm8650-sndcard", .data = &sm8650_priv_data },
 	{ .compatible = "qcom,sm8750-sndcard", .data = &sm8750_priv_data },
+	{ .compatible = "xiaomi,liuqin-sndcard", .data = &liuqin_priv_data },
 	{}
 };
 

@@ -1038,7 +1038,7 @@
  * PCM unusable. DAPM must not reach DSP1 Preloader: the image has no wmfw.
  */
 &sound {
-	compatible = "qcom,sm8450-sndcard";
+	compatible = "xiaomi,liuqin-sndcard";
 	model = "Xiaomi-Pad-6-Pro";
 
 	/*
