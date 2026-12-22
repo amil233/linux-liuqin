@@ -68,7 +68,7 @@
 		 * stdout-path is not used by either console -- it names the GENI debug
 		 * UART, which is not brought out on a retail unit.
 		 */
-		bootargs = "earlycon=simplefb keep_bootcon console=drm_log console=tty0 initcall_blacklist=simplefb_driver_init clk_ignore_unused pd_ignore_unused rootwait mtdoops.dump_oops=1 softlockup_panic=1 panic=0 qcom_q6v5_pas.slpi_auto_boot=0";
+		bootargs = "earlycon=simplefb keep_bootcon console=drm_log console=tty0 initcall_blacklist=simplefb_driver_init clk_ignore_unused pd_ignore_unused rootwait mtdoops.dump_oops=1 panic=0 qcom_q6v5_pas.slpi_auto_boot=0";
 
 		framebuffer: framebuffer@b8000000 {
 			compatible = "simple-framebuffer";
