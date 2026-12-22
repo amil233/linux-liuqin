@@ -534,11 +534,6 @@ static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
 
 	mode = host_params->hs_rate == PA_HS_MODE_B ? PHY_MODE_UFS_HS_B : PHY_MODE_UFS_HS_A;
 
-	/* Reset UFS Host Controller and PHY */
-	ret = ufs_qcom_host_reset(hba);
-	if (ret)
-		return ret;
-
 	if (phy->power_count)
 		phy_power_off(phy);
 
@@ -2266,6 +2261,23 @@ static void ufs_qcom_dump_dbg_regs(struct ufs_hba *hba)
 static int ufs_qcom_device_reset(struct ufs_hba *hba)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	int ret;
+
+	/*
+	 * Reset the host controller before asserting the device reset pulse.
+	 * The host may still be transmitting flow-control or dummy symbols;
+	 * resetting the device while the link is active has been observed to
+	 * produce PA/DL errors.
+	 *
+	 * Experimental: keep ufs_qcom_host_reset() here rather than in
+	 * ufs_qcom_power_up_sequence(), matching the ordering proposed by
+	 * Qualcomm for the SM8350/SM8450/SM8550 reboot PHY errors.  A future
+	 * upstream form should use a dedicated variant hook instead of
+	 * overloading the device_reset callback.
+	 */
+	ret = ufs_qcom_host_reset(hba);
+	if (ret)
+		dev_warn(hba->dev, "%s: host reset returned %d\n", __func__, ret);
 
 	/* reset gpio is optional */
 	if (!host->device_reset)
